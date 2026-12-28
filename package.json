@@ -18,6 +18,7 @@
     "test:permission": "bun run --cwd bridge test:permission",
     "test:security": "bun run --cwd bridge test:security",
     "test:phase1a": "bun run --cwd bridge test:phase1a",
+    "test:phase1b": "bun run --cwd bridge test:phase1b",
     "typecheck": "bun run --cwd bridge typecheck && bun run --cwd app typecheck"
   },
   "engines": {

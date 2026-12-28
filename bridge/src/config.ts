@@ -20,6 +20,8 @@ export interface BridgeConfig {
   usageCacheTtlMs: number;
   authCacheTtlMs: number;
   maxFileBytes: number;
+  maxRunningProcesses: number;
+  mcpConfigPath: string;
   circuitBreakerThreshold: number;
   circuitBreakerCooldownMs: number;
   maxPromptsPerSession: number;
@@ -42,6 +44,8 @@ export function loadConfig(): BridgeConfig {
     usageCacheTtlMs: parsePositiveInt(process.env.USAGE_CACHE_TTL_MS, 60_000),
     authCacheTtlMs: parsePositiveInt(process.env.AUTH_CACHE_TTL_MS, 15_000),
     maxFileBytes: parsePositiveInt(process.env.MAX_FILE_BYTES, 2 * 1024 * 1024),
+    maxRunningProcesses: parsePositiveInt(process.env.MAX_RUNNING_PROCESSES, 3),
+    mcpConfigPath: resolve(process.env.MCP_CONFIG_PATH || `${home}/.gemini/config/mcp_config.json`),
     circuitBreakerThreshold: parsePositiveInt(process.env.CIRCUIT_BREAKER_THRESHOLD, 3),
     circuitBreakerCooldownMs: parsePositiveInt(process.env.CIRCUIT_BREAKER_COOLDOWN_MS, 30_000),
     maxPromptsPerSession: parsePositiveInt(process.env.MAX_PROMPTS_PER_SESSION, 100),

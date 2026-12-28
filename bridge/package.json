@@ -11,6 +11,7 @@
     "test:permission": "bun run scripts/test-permission.ts",
     "test:security": "bun run scripts/test-api-security.ts",
     "test:phase1a": "bun run scripts/test-phase1a.ts",
+    "test:phase1b": "bun run scripts/test-phase1b.ts",
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {

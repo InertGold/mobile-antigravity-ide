@@ -235,6 +235,8 @@ export interface HealthResponse {
 
 export interface UsageResponse {
   cached: boolean;
+  stale?: boolean;
+  staleReason?: string;
   fetchedAt: string;
   expiresAt: string;
   data: {
@@ -244,6 +246,155 @@ export interface UsageResponse {
     command: Record<string, unknown>;
   };
 }
+
+// ---------- Phase 1B: Dev Server & Process Manager ----------
+
+export type ManagedProcessStatus = "running" | "stopped" | "exited" | "failed";
+
+export interface ProcessLogEntry {
+  seq: number;
+  ts: string;
+  stream: "stdout" | "stderr";
+  line: string;
+}
+
+export interface ManagedProcessInfo {
+  id: string;
+  project: string;
+  label: string;
+  command: string;
+  script?: string;
+  pid: number;
+  status: ManagedProcessStatus;
+  startedAt: string;
+  exitedAt: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  rssMiB: number;
+  detectedPorts: number[];
+}
+
+export interface ProcessScriptSuggestion {
+  name: string;
+  command: string;
+  source: "package.json" | "stack";
+  hint?: string;
+}
+
+export interface ProcessScriptsResponse {
+  project: string;
+  hasPackageJson: boolean;
+  stackHints: string[];
+  scripts: ProcessScriptSuggestion[];
+}
+
+export const StartProcessRequestSchema = z
+  .object({
+    project: ProjectNameSchema,
+    script: z.string().trim().min(1).max(128).optional(),
+    command: z.string().trim().min(1).max(1000).optional(),
+    label: z.string().trim().min(1).max(64).optional(),
+  })
+  .refine((v) => Boolean(v.script) !== Boolean(v.command), {
+    message: "Provide either 'script' or 'command' (not both).",
+  });
+
+// ---------- Phase 1B: Visual Config (.env / Rules / MCP) ----------
+
+export const ALLOWED_ENV_FILES = [".env", ".env.local", ".env.example"] as const;
+export type AllowedEnvFile = (typeof ALLOWED_ENV_FILES)[number];
+export const AllowedEnvFileSchema = z.enum(ALLOWED_ENV_FILES);
+
+export const EnvEntrySchema = z.object({
+  key: z
+    .string()
+    .trim()
+    .min(1, "Key is required.")
+    .max(128)
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Env key must match [A-Za-z_][A-Za-z0-9_]*. "),
+  value: z.string().max(32_768),
+  comment: z.string().max(500).optional(),
+});
+
+export const PutEnvRequestSchema = z.object({
+  project: ProjectNameSchema,
+  file: AllowedEnvFileSchema.default(".env"),
+  entries: z.array(EnvEntrySchema).max(500),
+});
+
+export interface EnvEntry {
+  key: string;
+  value: string;
+  comment?: string;
+}
+
+export interface EnvConfigResponse {
+  project: string;
+  file: AllowedEnvFile;
+  exists: boolean;
+  gitignored: boolean;
+  entries: EnvEntry[];
+}
+
+export const PutRuleRequestSchema = z.object({
+  project: ProjectNameSchema,
+  path: z.string().trim().min(1).max(160),
+  content: z.string().max(262_144),
+});
+
+export const DeleteRuleRequestSchema = z.object({
+  project: ProjectNameSchema,
+  path: z.string().trim().min(1).max(160),
+});
+
+export interface RuleFileRecord {
+  path: string;
+  name: string;
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export const McpServerNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Server name is required.")
+  .max(64)
+  .regex(
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
+    "Server name may only contain letters, numbers, '.', '_', and '-'."
+  );
+
+export const McpServerEntrySchema = z
+  .object({
+    command: z.string().trim().min(1).max(512).optional(),
+    args: z.array(z.string().max(1024)).max(128).optional(),
+    env: z.record(z.string().min(1).max(128), z.string().max(32_768)).optional(),
+    serverUrl: z
+      .string()
+      .trim()
+      .url("serverUrl must be a valid URL.")
+      .refine(
+        (u) => u.startsWith("http://") || u.startsWith("https://"),
+        "serverUrl must start with http:// or https://."
+      )
+      .optional(),
+    headers: z.record(z.string().min(1).max(128), z.string().max(8192)).optional(),
+    disabled: z.boolean().optional(),
+  })
+  .strict()
+  .refine((entry) => Boolean(entry.command) !== Boolean(entry.serverUrl), {
+    message: "Each MCP server must define either 'command' (stdio) or 'serverUrl' (http), not both.",
+  });
+
+export const McpConfigSchema = z
+  .object({
+    mcpServers: z.record(McpServerNameSchema, McpServerEntrySchema),
+  })
+  .strict();
+
+export type McpServerEntry = z.infer<typeof McpServerEntrySchema>;
+export type McpConfig = z.infer<typeof McpConfigSchema>;
 
 export interface FileEntry {
   name: string;

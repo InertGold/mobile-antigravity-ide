@@ -8,7 +8,9 @@ import {
   ExternalLink,
   GitCompareArrows,
   Globe,
+  Info,
   RefreshCw,
+  Terminal,
 } from "lucide-react";
 import {
   computeLineStats,
@@ -21,12 +23,23 @@ import type { FileDiffItem } from "../types.ts";
 
 const PRESET_PORTS = ["5173", "3000", "8000"];
 
+function isCodespacesHost(hostname: string): boolean {
+  return /^.+-\d+\.app\.github\.dev$/.test(hostname);
+}
+
+function isLocalHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1";
+}
+
 function buildPreviewUrlForPort(port: string): string {
-  const { protocol, hostname } = window.location;
-  // Support GitHub Codespaces forwarded port subdomain pattern: <name>-8787.app.github.dev
-  if (hostname.includes(".app.github.dev")) {
+  const { hostname } = window.location;
+  // GitHub Codespaces forwarded port subdomain: <name>-8787.app.github.dev -> https://<name>-<P>.app.github.dev
+  if (isCodespacesHost(hostname)) {
     const replaced = hostname.replace(/-\d+\.app\.github\.dev$/, `-${port}.app.github.dev`);
-    return `${protocol}//${replaced}`;
+    return `https://${replaced}`;
+  }
+  if (isLocalHost(hostname)) {
+    return `http://localhost:${port}`;
   }
   return `http://${hostname}:${port}`;
 }
@@ -199,20 +212,78 @@ function UnifiedDiffEditor({ diff }: { diff: FileDiffItem }) {
 }
 
 function PreviewPane() {
+  const processes = useIdeStore((s) => s.processes);
+  const projects = useIdeStore((s) => s.projects);
+  const activeProjectId = useIdeStore((s) => s.activeProjectId);
+  const previewPort = useIdeStore((s) => s.previewPort);
+  const setPreviewPort = useIdeStore((s) => s.setPreviewPort);
+  const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
+  const overlayOpen = useIdeStore(
+    (s) => s.gitSheetOpen || s.processSheetOpen || s.configSheetOpen || s.projectModalOpen
+  );
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
+
   const [urlInput, setUrlInput] = useState<string>("");
   const [activeUrl, setActiveUrl] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  const runningDetectedPorts = useMemo(() => {
+    const portMap = new Map<number, { port: number; processId: string; label: string; isActiveProject: boolean }>();
+    for (const proc of processes) {
+      if (proc.status !== "running") continue;
+      for (const port of proc.detectedPorts) {
+        const isActiveProject = Boolean(activeProject && proc.project === activeProject.name);
+        if (!portMap.has(port) || isActiveProject) {
+          portMap.set(port, {
+            port,
+            processId: proc.id,
+            label: proc.label,
+            isActiveProject,
+          });
+        }
+      }
+    }
+    return Array.from(portMap.values()).sort((a, b) => {
+      if (a.isActiveProject !== b.isActiveProject) return a.isActiveProject ? -1 : 1;
+      return a.port - b.port;
+    });
+  }, [processes, activeProject]);
+
+  const activePortsSet = useMemo(
+    () => new Set(runningDetectedPorts.map((d) => String(d.port))),
+    [runningDetectedPorts]
+  );
+
+  const isLocal = isLocalHost(window.location.hostname);
+  const isCodespaces = isCodespacesHost(window.location.hostname);
+
   const loadPort = (port: string) => {
-    const target = buildPreviewUrlForPort(port);
+    const cleaned = port.trim().replace(/^:/, "");
+    if (!/^\d{2,5}$/.test(cleaned)) return;
+    const target = buildPreviewUrlForPort(cleaned);
+    setPreviewPort(cleaned);
     setUrlInput(target);
     setActiveUrl(target);
     setReloadNonce((n) => n + 1);
   };
 
+  useEffect(() => {
+    if (previewPort && /^\d{2,5}$/.test(previewPort)) {
+      const target = buildPreviewUrlForPort(previewPort);
+      setUrlInput(target);
+      setActiveUrl(target);
+      setReloadNonce((n) => n + 1);
+    }
+  }, [previewPort]);
+
   const applyUrl = () => {
     const trimmed = urlInput.trim();
     if (!trimmed) return;
+    if (/^:?\d{2,5}$/.test(trimmed)) {
+      loadPort(trimmed);
+      return;
+    }
     const normalized =
       trimmed.startsWith("http://") ||
       trimmed.startsWith("https://") ||
@@ -224,13 +295,21 @@ function PreviewPane() {
     setReloadNonce((n) => n + 1);
   };
 
+  const openLogsForCurrent = () => {
+    const match = runningDetectedPorts.find(
+      (d) => previewPort && String(d.port) === previewPort
+    ) ?? runningDetectedPorts[0];
+    setProcessSheetOpen(true, match?.processId ?? null);
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
       {/* URL & Port Controls */}
       <div className="shrink-0 p-2.5 bg-surface border-b border-line space-y-2">
         <div className="flex items-center gap-1.5">
           <input
-            type="url"
+            type="text"
+            inputMode="url"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             onKeyDown={(e) => {
@@ -239,12 +318,14 @@ function PreviewPane() {
             autoCorrect="off"
             autoCapitalize="off"
             spellCheck={false}
-            placeholder="http://localhost:5173"
+            data-testid="preview-url-input"
+            placeholder={isCodespaces ? "Port (e.g. 5173) or URL" : "Port (e.g. 5173) or http://localhost:5173"}
             className="flex-1 h-8 px-2.5 rounded-lg bg-canvas border border-line focus:border-accent focus:outline-none text-[12px] font-mono text-ink placeholder:text-ink-dim"
           />
           <button
             type="button"
             onClick={applyUrl}
+            data-testid="preview-go-btn"
             className="h-8 px-2.5 rounded-lg bg-accent-dim text-white text-[11.5px] font-medium hover:bg-accent shrink-0"
           >
             Go
@@ -258,21 +339,31 @@ function PreviewPane() {
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
-          {activeUrl && (
-            <a
-              href={activeUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="h-8 w-8 rounded-lg bg-elevated border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0"
-              aria-label="Open preview in new tab"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          )}
         </div>
 
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {PRESET_PORTS.map((port) => (
+        {/* Detected + Preset Port Chips */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar" data-testid="preview-port-chips">
+          {runningDetectedPorts.map((item) => {
+            const selected = previewPort === String(item.port);
+            return (
+              <button
+                key={`${item.processId}:${item.port}`}
+                type="button"
+                data-testid={`preview-detected-port-${item.port}`}
+                onClick={() => loadPort(String(item.port))}
+                className={`h-6 px-2 rounded-full border text-[11px] font-mono flex items-center gap-1 shrink-0 transition-colors ${
+                  selected
+                    ? "bg-ok/20 border-ok/50 text-ok"
+                    : "bg-ok/10 border-ok/30 text-ok hover:bg-ok/20"
+                }`}
+                title={`${item.label} (detected live port)`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-ok shrink-0 animate-pulse" />
+                :{item.port}
+              </button>
+            );
+          })}
+          {PRESET_PORTS.filter((p) => !activePortsSet.has(p)).map((port) => (
             <button
               key={port}
               type="button"
@@ -283,24 +374,70 @@ function PreviewPane() {
             </button>
           ))}
         </div>
+
+        {/* Quick Actions: Open in New Tab & Process Logs / Send Errors */}
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={openLogsForCurrent}
+            data-testid="preview-open-logs-btn"
+            className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1.5 shrink-0"
+          >
+            <Terminal className="w-3.5 h-3.5 text-warn shrink-0" />
+            Logs / Send Errors
+          </button>
+
+          {activeUrl ? (
+            <a
+              href={activeUrl}
+              target="_blank"
+              rel="noreferrer"
+              data-testid="preview-new-tab-btn"
+              className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-accent/50 text-[11px] font-medium text-accent flex items-center gap-1.5 shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+              Open in New Tab
+            </a>
+          ) : (
+            <span className="text-[10.5px] text-ink-dim truncate">
+              {isCodespaces ? "Codespaces subdomain auto-mapping" : "Localhost preview mapping"}
+            </span>
+          )}
+        </div>
+
+        {isLocal && activeUrl && (
+          <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated/70 border border-line text-[10.5px] text-ink-muted leading-snug">
+            <Info className="w-3.5 h-3.5 text-accent shrink-0 mt-0.5" />
+            <span>
+              If this container port isn&apos;t published on localhost yet, forward it or use{" "}
+              <strong className="text-ink">Logs / Send Errors</strong> to inspect output.
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Sandboxed Preview Frame */}
+      {/* Sandboxed Preview Frame (unmounted while modal sheets are open so native OOPIF error surfaces never bleed over overlays) */}
       <div className="flex-1 min-h-0 bg-canvas relative">
         {activeUrl ? (
-          <iframe
-            key={`${activeUrl}:${reloadNonce}`}
-            src={activeUrl}
-            title="Live Preview"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            className="w-full h-full border-0 bg-white"
-          />
+          overlayOpen ? (
+            <div className="w-full h-full bg-canvas" />
+          ) : (
+            <iframe
+              key={`${activeUrl}:${reloadNonce}`}
+              src={activeUrl}
+              title="Live Preview"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              className="w-full h-full border-0 bg-white"
+            />
+          )
         ) : (
           <div className="h-full flex flex-col items-center justify-center text-center px-6">
             <Globe className="w-8 h-8 text-ink-dim mb-2.5" />
-            <p className="text-[13.5px] font-medium text-ink mb-1">Live Preview</p>
-            <p className="text-[12px] text-ink-muted max-w-[260px]">
-              Pick a dev server port above or enter a local URL to preview it inside the IDE.
+            <p className="text-[13.5px] font-medium text-ink mb-1">Smart Live Preview</p>
+            <p className="text-[12px] text-ink-muted max-w-[270px] leading-relaxed">
+              {runningDetectedPorts.length > 0
+                ? "Tap a live green port chip above to preview your running dev server."
+                : "Start a dev server from the top bar or enter a port/URL above to preview it."}
             </p>
           </div>
         )}

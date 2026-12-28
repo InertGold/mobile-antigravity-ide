@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderPlus, Gauge, GitBranch, Plus, RefreshCw } from "lucide-react";
+import {
+  ChevronDown,
+  FolderPlus,
+  Gauge,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Server,
+  Settings,
+} from "lucide-react";
 import { parseQuotaFromUsage } from "../lib/api.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
 
@@ -11,6 +20,9 @@ export function TopBar() {
   const wsState = useIdeStore((s) => s.wsState);
   const gitStatus = useIdeStore((s) => s.gitStatus);
   const setGitSheetOpen = useIdeStore((s) => s.setGitSheetOpen);
+  const processes = useIdeStore((s) => s.processes);
+  const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
+  const setConfigSheetOpen = useIdeStore((s) => s.setConfigSheetOpen);
   const usage = useIdeStore((s) => s.usage);
   const usageLoading = useIdeStore((s) => s.usageLoading);
   const refreshUsage = useIdeStore((s) => s.refreshUsage);
@@ -22,6 +34,10 @@ export function TopBar() {
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
   const quota = parseQuotaFromUsage(usage);
+  const runningProcs = processes.filter((p) => p.status === "running");
+  const totalDevRamMiB = Math.round(
+    runningProcs.reduce((sum, p) => sum + (p.rssMiB || 0), 0)
+  );
 
   useEffect(() => {
     const onOutside = (ev: MouseEvent) => {
@@ -62,9 +78,9 @@ export function TopBar() {
 
   return (
     <header className="pt-safe shrink-0 bg-surface border-b border-line z-30">
-      <div className="h-12 px-2 flex items-center justify-between gap-1 w-full overflow-visible">
+      <div className="h-12 px-1.5 flex items-center justify-between gap-1 w-full overflow-visible">
         {/* Project selector */}
-        <div className="relative flex-1 min-w-0 max-w-[122px]" ref={menuRef}>
+        <div className="relative flex-1 min-w-[58px] max-w-[104px]" ref={menuRef}>
           <button
             type="button"
             onClick={() => {
@@ -72,13 +88,13 @@ export function TopBar() {
               setQuotaOpen(false);
             }}
             data-testid="project-selector"
-            className="w-full h-8 px-2 rounded-lg bg-elevated border border-line hover:border-line-strong flex items-center justify-between gap-1 text-left transition-colors"
+            className="w-full h-7 px-1.5 rounded-lg bg-elevated border border-line hover:border-line-strong flex items-center justify-between gap-0.5 text-left transition-colors"
             aria-label="Select project"
           >
-            <span className="text-[12px] font-medium text-ink truncate">
+            <span className="text-[11.5px] font-medium text-ink truncate">
               {activeProject ? activeProject.name : "No project"}
             </span>
-            <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+            <ChevronDown className="w-3 h-3 text-ink-muted shrink-0" />
           </button>
 
           {menuOpen && (
@@ -149,24 +165,77 @@ export function TopBar() {
                 setGitSheetOpen(true);
               }}
               data-testid="git-badge-btn"
-              className="h-7 px-1.5 rounded-full bg-elevated border border-line hover:border-line-strong flex items-center gap-1 text-[10.5px] font-medium text-ink transition-colors whitespace-nowrap max-w-[92px]"
-              title="Open Git Control"
+              className="h-7 px-1.5 rounded-full bg-elevated border border-line hover:border-line-strong flex items-center gap-1 text-[10px] font-medium text-ink transition-colors whitespace-nowrap"
+              title={`Git: ${gitStatus?.initialized ? gitStatus.branch || "HEAD" : "Not initialized"}`}
               aria-label="Open Git control sheet"
             >
               <GitBranch className="w-3 h-3 text-accent shrink-0" />
-              <span className="truncate font-mono max-w-[46px]">
+              <span className="hidden min-[440px]:inline truncate font-mono max-w-[46px]">
                 {gitStatus?.initialized ? gitStatus.branch || "HEAD" : "Git"}
               </span>
               {gitStatus && gitStatus.dirtyCount > 0 && (
                 <span
                   data-testid="git-dirty-count"
-                  className="min-w-[15px] h-[15px] px-1 rounded-full bg-warn/20 text-warn text-[9.5px] font-bold flex items-center justify-center tabular-nums leading-none shrink-0"
+                  className="min-w-[14px] h-[14px] px-0.5 rounded-full bg-warn/20 text-warn text-[9px] font-bold flex items-center justify-center tabular-nums leading-none shrink-0"
                 >
                   {gitStatus.dirtyCount}
                 </span>
               )}
             </button>
           )}
+
+          {/* Dev Servers / Processes pill */}
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              setQuotaOpen(false);
+              setProcessSheetOpen(true);
+            }}
+            data-testid="processes-pill"
+            className={`h-7 rounded-full border flex items-center justify-center gap-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
+              runningProcs.length > 0
+                ? "px-1.5 bg-ok/10 border-ok/35 text-ok"
+                : "w-7 bg-elevated border-line text-ink-muted hover:text-ink hover:border-line-strong"
+            }`}
+            title={
+              runningProcs.length > 0
+                ? `${runningProcs.length} running · ${totalDevRamMiB} MB dev RAM`
+                : "Dev servers & processes"
+            }
+            aria-label="Open dev servers and process manager"
+          >
+            {runningProcs.length > 0 ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-ok shrink-0 animate-pulse" />
+                <span data-testid="processes-running-count" className="tabular-nums font-semibold">
+                  {runningProcs.length}
+                </span>
+                <span className="text-ink-dim leading-none">·</span>
+                <span className="tabular-nums text-[9.5px] text-ink-muted">
+                  {totalDevRamMiB}M
+                </span>
+              </>
+            ) : (
+              <Server className="w-3.5 h-3.5 shrink-0" />
+            )}
+          </button>
+
+          {/* Config gear button */}
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              setQuotaOpen(false);
+              setConfigSheetOpen(true);
+            }}
+            data-testid="config-btn"
+            className="h-7 w-7 rounded-full bg-elevated border border-line hover:border-line-strong flex items-center justify-center text-ink-muted hover:text-ink transition-colors shrink-0"
+            title="Config (.env, Rules, MCP)"
+            aria-label="Open configuration sheet"
+          >
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+          </button>
 
           {/* Quota pill */}
           <div className="relative" ref={quotaRef}>
@@ -177,16 +246,22 @@ export function TopBar() {
                 setMenuOpen(false);
               }}
               data-testid="quota-pill"
-              className="h-7 px-1.5 rounded-full bg-elevated border border-line flex items-center gap-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
-              title="Remaining quota (5h / weekly)"
+              className={`h-7 px-1.5 rounded-full bg-elevated border flex items-center gap-0.5 text-[10px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap ${
+                usage?.stale ? "border-warn/40" : "border-line"
+              }`}
+              title={
+                usage?.stale
+                  ? "Remaining quota (5h / weekly) — stale cached snapshot"
+                  : "Remaining quota (5h / weekly)"
+              }
             >
-              <Gauge className="w-3 h-3 text-accent shrink-0 mr-0.5" />
+              <Gauge className={`w-3 h-3 shrink-0 mr-0.5 ${usage?.stale ? "text-warn" : "text-accent"}`} />
               <span className="tabular-nums text-ink">
-                {quota.fiveHourPct !== null ? `${quota.fiveHourPct}%` : "—"}
+                {quota.fiveHourPct !== null ? `${quota.fiveHourPct}` : "—"}
               </span>
               <span className="text-ink-dim">/</span>
               <span className="tabular-nums">
-                {quota.weeklyPct !== null ? `${quota.weeklyPct}%` : "—"}
+                {quota.weeklyPct !== null ? `${quota.weeklyPct}` : "—"}
               </span>
             </button>
 
@@ -207,8 +282,14 @@ export function TopBar() {
                   <QuotaRow label="5-hour remaining" pct={quota.fiveHourPct} />
                   <QuotaRow label="Weekly remaining" pct={quota.weeklyPct} />
                 </div>
-                {usage?.cached && (
-                  <p className="mt-2 text-[10px] text-ink-dim">Cached from bridge (60s TTL)</p>
+                {usage?.stale ? (
+                  <p className="mt-2 text-[10px] text-warn">
+                    Showing cached snapshot (refresh timed out or failed).
+                  </p>
+                ) : (
+                  usage?.cached && (
+                    <p className="mt-2 text-[10px] text-ink-dim">Cached from bridge (60s TTL)</p>
+                  )
                 )}
               </div>
             )}
@@ -217,7 +298,7 @@ export function TopBar() {
           {/* WebSocket status pill */}
           <span
             data-testid="ws-status-pill"
-            className={`h-7 px-1.5 rounded-full border flex items-center gap-1 text-[10.5px] font-medium whitespace-nowrap ${wsBadge.ring} ${wsBadge.text}`}
+            className={`h-7 px-1.5 rounded-full border flex items-center gap-1 text-[10px] font-medium whitespace-nowrap ${wsBadge.ring} ${wsBadge.text}`}
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wsBadge.dot}`} />
             {wsBadge.label}

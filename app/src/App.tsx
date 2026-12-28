@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useMemo } from "react";
 import { Code2, GitCompareArrows, MessageSquareText } from "lucide-react";
 import { ChatTab } from "./components/ChatTab.tsx";
 import { CodeTab } from "./components/CodeTab.tsx";
@@ -10,11 +10,22 @@ import { deriveSessionView } from "./lib/events.ts";
 import { useIdeStore } from "./store/useIdeStore.ts";
 import type { TabId } from "./types.ts";
 
+// Lazy-load Phase 1B bottom sheets so initial gzipped bundle stays well below 250 kB
+const ProcessSheet = lazy(() =>
+  import("./components/ProcessSheet.tsx").then((m) => ({ default: m.ProcessSheet }))
+);
+const ConfigSheet = lazy(() =>
+  import("./components/ConfigSheet.tsx").then((m) => ({ default: m.ConfigSheet }))
+);
+
 export function App() {
   const activeTab = useIdeStore((s) => s.activeTab);
   const setActiveTab = useIdeStore((s) => s.setActiveTab);
   const bootstrap = useIdeStore((s) => s.bootstrap);
   const disconnectWs = useIdeStore((s) => s.disconnectWs);
+  const refreshProcesses = useIdeStore((s) => s.refreshProcesses);
+  const processSheetOpen = useIdeStore((s) => s.processSheetOpen);
+  const configSheetOpen = useIdeStore((s) => s.configSheetOpen);
   const events = useIdeStore((s) => s.events);
   const fileDirty = useIdeStore((s) => s.fileDirty);
   const toast = useIdeStore((s) => s.toast);
@@ -25,6 +36,16 @@ export function App() {
       disconnectWs();
     };
   }, [bootstrap, disconnectWs]);
+
+  // Lightweight background poll for live dev server count & RAM in TopBar
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshProcesses();
+      }
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [refreshProcesses]);
 
   const { pendingCount, diffCount } = useMemo(() => {
     const view = deriveSessionView(events);
@@ -59,7 +80,7 @@ export function App() {
     <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-canvas text-ink">
       <TopBar />
 
-      <main className="flex-1 min-h-0 w-full overflow-hidden relative">
+      <main className="flex-1 min-h-0 w-full overflow-hidden relative isolate">
         <div className={activeTab === "chat" ? "h-full w-full" : "hidden"}>
           <ChatTab />
         </div>
@@ -136,6 +157,16 @@ export function App() {
 
       <NewProjectModal />
       <GitSheet />
+      {processSheetOpen && (
+        <Suspense fallback={null}>
+          <ProcessSheet />
+        </Suspense>
+      )}
+      {configSheetOpen && (
+        <Suspense fallback={null}>
+          <ConfigSheet />
+        </Suspense>
+      )}
     </div>
   );
 }

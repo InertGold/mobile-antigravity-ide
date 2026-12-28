@@ -304,12 +304,26 @@ export function ChatTab() {
         {codeContext && (
           <div
             data-testid="composer-context-chip"
-            className="mb-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-accent/10 border border-accent/30"
+            className={`mb-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border ${
+              codeContext.kind === "process_error"
+                ? "bg-err/10 border-err/35"
+                : "bg-accent/10 border-accent/30"
+            }`}
           >
             <div className="flex items-center gap-1.5 min-w-0">
-              <Code2 className="w-3.5 h-3.5 text-accent shrink-0" />
-              <span className="text-[11.5px] font-mono text-accent truncate">
-                {codeContext.filePath}:{codeContext.startLine}-{codeContext.endLine}
+              {codeContext.kind === "process_error" ? (
+                <Terminal className="w-3.5 h-3.5 text-err shrink-0" />
+              ) : (
+                <Code2 className="w-3.5 h-3.5 text-accent shrink-0" />
+              )}
+              <span
+                className={`text-[11.5px] font-mono truncate ${
+                  codeContext.kind === "process_error" ? "text-err" : "text-accent"
+                }`}
+              >
+                {codeContext.kind === "process_error"
+                  ? codeContext.title || codeContext.filePath
+                  : `${codeContext.filePath}:${codeContext.startLine}-${codeContext.endLine}`}
               </span>
             </div>
             <button

@@ -80,6 +80,8 @@ export interface UsageGroup {
 
 export interface UsageResponse {
   cached: boolean;
+  stale?: boolean;
+  staleReason?: string;
   fetchedAt: string;
   expiresAt: string;
   data: {
@@ -183,6 +185,8 @@ export type WsServerFrame =
   | WsPongFrame;
 
 export interface CodeContextChip {
+  kind?: "code" | "process_error";
+  title?: string;
   filePath: string;
   startLine: number;
   endLine: number;
@@ -274,4 +278,91 @@ export interface GitDiffResponse {
   oldText: string;
   newText: string;
   truncated: boolean;
+}
+
+// ---------- Phase 1B: Dev Server & Process Manager ----------
+
+export type ManagedProcessStatus = "running" | "stopped" | "exited" | "failed";
+
+export interface ProcessLogEntry {
+  seq: number;
+  ts: string;
+  stream: "stdout" | "stderr";
+  line: string;
+}
+
+export interface ManagedProcessInfo {
+  id: string;
+  project: string;
+  label: string;
+  command: string;
+  script?: string;
+  pid: number;
+  status: ManagedProcessStatus;
+  startedAt: string;
+  exitedAt: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  rssMiB: number;
+  detectedPorts: number[];
+}
+
+export interface ProcessScriptSuggestion {
+  name: string;
+  command: string;
+  source: "package.json" | "stack";
+  hint?: string;
+}
+
+export interface ProcessScriptsResponse {
+  project: string;
+  hasPackageJson: boolean;
+  stackHints: string[];
+  scripts: ProcessScriptSuggestion[];
+}
+
+// ---------- Phase 1B: Visual Config (.env / Rules / MCP) ----------
+
+export type ConfigTabId = "env" | "rules" | "mcp";
+export type AllowedEnvFile = ".env" | ".env.local" | ".env.example";
+
+export interface EnvEntry {
+  key: string;
+  value: string;
+  comment?: string;
+}
+
+export interface EnvConfigResponse {
+  project: string;
+  file: AllowedEnvFile;
+  exists: boolean;
+  gitignored: boolean;
+  entries: EnvEntry[];
+}
+
+export interface RuleFileRecord {
+  path: string;
+  name: string;
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export interface McpServerEntry {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  serverUrl?: string;
+  headers?: Record<string, string>;
+  disabled?: boolean;
+}
+
+export interface McpConfig {
+  mcpServers: Record<string, McpServerEntry>;
+}
+
+export interface McpConfigResponse {
+  path: string;
+  exists: boolean;
+  config: McpConfig;
 }

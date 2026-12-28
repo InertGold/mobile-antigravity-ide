@@ -9,6 +9,7 @@ import {
   fetchFiles,
   fetchGitStatus,
   fetchHealth,
+  fetchProcesses,
   fetchProjects,
   fetchSessionEvents,
   fetchSessions,
@@ -43,6 +44,7 @@ import type {
   DiffSubTab,
   FileEntry,
   GitStatusResponse,
+  ManagedProcessInfo,
   ProjectRecord,
   SessionRecord,
   SessionStatus,
@@ -77,6 +79,18 @@ interface IdeState {
   gitLoading: boolean;
   gitSheetOpen: boolean;
   setGitSheetOpen: (open: boolean) => void;
+
+  // Processes & Config Sheets (Phase 1B)
+  processes: ManagedProcessInfo[];
+  processSheetOpen: boolean;
+  processSheetFocusId: string | null;
+  setProcessSheetOpen: (open: boolean, focusId?: string | null) => void;
+  refreshProcesses: () => Promise<void>;
+  configSheetOpen: boolean;
+  setConfigSheetOpen: (open: boolean) => void;
+  previewPort: string | null;
+  setPreviewPort: (port: string | null) => void;
+  openPreviewForPort: (port: number) => void;
 
   // Sessions & Events & WebSocket
   sessions: SessionRecord[];
@@ -378,6 +392,35 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     }
   },
 
+  processes: [],
+  processSheetOpen: false,
+  processSheetFocusId: null,
+  setProcessSheetOpen: (processSheetOpen, focusId = null) => {
+    set({ processSheetOpen, processSheetFocusId: processSheetOpen ? focusId : null });
+    if (processSheetOpen) {
+      void get().refreshProcesses();
+    }
+  },
+  refreshProcesses: async () => {
+    try {
+      const list = await fetchProcesses();
+      set({ processes: list });
+    } catch {
+      // Keep previous list on transient network blips
+    }
+  },
+  configSheetOpen: false,
+  setConfigSheetOpen: (configSheetOpen) => set({ configSheetOpen }),
+  previewPort: null,
+  setPreviewPort: (previewPort) => set({ previewPort }),
+  openPreviewForPort: (port) =>
+    set({
+      previewPort: String(port),
+      processSheetOpen: false,
+      activeTab: "diffs",
+      diffSubTab: "preview",
+    }),
+
   sessions: [],
   activeSessionId: null,
   sessionStatus: "idle",
@@ -428,6 +471,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
     if (healthy) {
       void get().refreshUsage();
+      void get().refreshProcesses();
     }
 
     try {
@@ -957,7 +1001,9 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     }
 
     const composed = chip
-      ? `Context from \`${chip.filePath}:${chip.startLine}-${chip.endLine}\`:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please inspect this code snippet."}`
+      ? chip.kind === "process_error"
+        ? `${chip.title || "Dev server error logs"}:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please diagnose these errors and suggest or apply a fix."}`
+        : `Context from \`${chip.filePath}:${chip.startLine}-${chip.endLine}\`:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please inspect this code snippet."}`
       : rawText;
 
     wsInstance.send(JSON.stringify({ type: "prompt", text: composed }));

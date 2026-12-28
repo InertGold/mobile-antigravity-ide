@@ -6,6 +6,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { AcpSessionManager, BridgeSessionError } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
 import { redactSensitive, type BridgeConfig } from "./config.ts";
+import { ConfigManager, ConfigManagerError } from "./config/manager.ts";
 import type { EventStore } from "./db/store.ts";
 import {
   assertNotProtectedPath,
@@ -16,19 +17,24 @@ import {
 } from "./fs/jail.ts";
 import { CheckpointNotFoundError, ShadowCheckpointManager } from "./git/checkpoints.ts";
 import { GitServiceError, JailedGitService } from "./git/service.ts";
+import { ProcessManager, ProcessManagerError } from "./runtime/process-manager.ts";
 import {
   BRIDGE_VERSION,
   CreateFileRequestSchema,
   CreateProjectRequestSchema,
   CreateSessionRequestSchema,
   DeleteFileRequestSchema,
+  DeleteRuleRequestSchema,
   GitBranchRequestSchema,
   GitCommitRequestSchema,
   GitProjectRefSchema,
   GitStageRequestSchema,
   ProjectNameSchema,
+  PutEnvRequestSchema,
   PutFileRequestSchema,
+  PutRuleRequestSchema,
   RenameFileRequestSchema,
+  StartProcessRequestSchema,
   WsClientMessageSchema,
   type EventsPageResponse,
   type FileEntry,
@@ -49,6 +55,8 @@ export interface BridgeAppDeps {
   cli: AgyCliService;
   checkpoints: ShadowCheckpointManager;
   git: JailedGitService;
+  processes: ProcessManager;
+  configManager: ConfigManager;
 }
 
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number | null {
@@ -156,12 +164,24 @@ async function syncProjectsFromDisk(config: BridgeConfig, store: EventStore) {
 }
 
 export function createBridgeApp(deps: BridgeAppDeps): Hono {
-  const { config, store, hub, sessions, cli, checkpoints, git } = deps;
+  const { config, store, hub, sessions, cli, checkpoints, git, processes, configManager } = deps;
   const app = new Hono();
 
   app.onError((err, c) => {
     if (err instanceof PathJailError) {
       return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof ProcessManagerError) {
+      return c.json(
+        { error: err.message, code: err.code },
+        err.status as 400 | 403 | 404 | 409 | 429 | 500
+      );
+    }
+    if (err instanceof ConfigManagerError) {
+      return c.json(
+        { error: err.message, code: err.code },
+        err.status as 400 | 403 | 404 | 409 | 413 | 500
+      );
     }
     if (err instanceof CheckpointNotFoundError) {
       return c.json({ error: err.message, code: "CHECKPOINT_NOT_FOUND" }, 404);
@@ -827,6 +847,263 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     const rewound = await checkpoints.rewindToCheckpoint(sessionId, checkpointId);
     sessions.emitRewound(sessionId, rewound);
     return c.json({ ok: true, rewound });
+  });
+
+  // ---------- Dev Server & Process Manager API ----------
+
+  app.get("/api/processes/scripts", async (c) => {
+    const parsed = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsed.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const result = await processes.inspectScripts(parsed.data);
+    return c.json(result);
+  });
+
+  app.get("/api/processes", async (c) => {
+    const projectRaw = c.req.query("project");
+    let projectFilter: string | undefined;
+    if (projectRaw !== undefined && projectRaw !== "") {
+      const parsed = ProjectNameSchema.safeParse(projectRaw);
+      if (!parsed.success) {
+        return c.json({ error: "Invalid project name." }, 400);
+      }
+      projectFilter = parsed.data;
+    }
+    const list = await processes.list(projectFilter);
+    return c.json({ processes: list });
+  });
+
+  app.post("/api/processes/start", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = StartProcessRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; "), details: parsed.error.issues },
+        400
+      );
+    }
+    const info = await processes.start(parsed.data);
+    return c.json({ process: info }, 201);
+  });
+
+  app.post("/api/processes/:id/stop", async (c) => {
+    const id = c.req.param("id");
+    const info = await processes.stop(id);
+    return c.json({ ok: true, process: info });
+  });
+
+  app.post("/api/processes/:id/restart", async (c) => {
+    const id = c.req.param("id");
+    const info = await processes.restart(id);
+    return c.json({ ok: true, process: info });
+  });
+
+  app.get("/api/processes/:id/logs", (c) => {
+    const id = c.req.param("id");
+    const tailParsed = parseNonNegativeInt(c.req.query("tail"), 200);
+    if (tailParsed === null || tailParsed > 500) {
+      return c.json({ error: "Query parameter 'tail' must be an integer between 0 and 500." }, 400);
+    }
+    const result = processes.getLogs(id, tailParsed);
+    return c.json(result);
+  });
+
+  app.get("/api/processes/:id/logs/stream", (c) => {
+    const id = c.req.param("id");
+    const tailParsed = parseNonNegativeInt(c.req.query("tail"), 100);
+    if (tailParsed === null || tailParsed > 500) {
+      return c.json({ error: "Query parameter 'tail' must be an integer between 0 and 500." }, 400);
+    }
+
+    const encoder = new TextEncoder();
+    let cleanup: (() => void) | null = null;
+
+    // Validate process exists before opening stream headers
+    processes.getLogs(id, 0);
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        let keepalive: Timer | undefined;
+
+        const safeClose = () => {
+          if (closed) return;
+          closed = true;
+          if (keepalive) clearInterval(keepalive);
+          cleanup?.();
+          cleanup = null;
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        };
+
+        const sendEvent = (eventName: string, data: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          } catch {
+            safeClose();
+          }
+        };
+
+        const sub = processes.subscribeLogs(id, tailParsed, {
+          onLog: (entry) => sendEvent("log", entry),
+          onExit: (info) => {
+            sendEvent("exit", info);
+            safeClose();
+          },
+        });
+
+        cleanup = () => sub.unsubscribe();
+
+        for (const entry of sub.initialLogs) {
+          sendEvent("log", entry);
+        }
+
+        if (sub.status !== "running") {
+          sendEvent("done", { id, status: sub.status });
+          safeClose();
+          return;
+        }
+
+        keepalive = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(": keepalive\n\n"));
+          } catch {
+            safeClose();
+          }
+        }, 15_000);
+
+        c.req.raw.signal.addEventListener("abort", safeClose, { once: true });
+      },
+      cancel() {
+        cleanup?.();
+        cleanup = null;
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  });
+
+  // ---------- Visual Config API (.env / Rules / MCP) ----------
+
+  app.get("/api/config/env", async (c) => {
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const file = c.req.query("file") ?? ".env";
+    const result = await configManager.readEnv(parsedProject.data, file);
+    return c.json(result);
+  });
+
+  app.put("/api/config/env", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    // Do NOT log rawBody or env values!
+    if (
+      rawBody &&
+      typeof rawBody === "object" &&
+      "file" in rawBody &&
+      typeof (rawBody as { file?: unknown }).file === "string"
+    ) {
+      const candidateFile = (rawBody as { file: string }).file;
+      if (candidateFile !== ".env" && candidateFile !== ".env.local" && candidateFile !== ".env.example") {
+        return c.json(
+          { error: "Only .env, .env.local, .env.example are allowed.", code: "ENV_FILE_FORBIDDEN" },
+          403
+        );
+      }
+    }
+    const parsed = PutEnvRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const result = await configManager.writeEnv(
+      parsed.data.project,
+      parsed.data.file,
+      parsed.data.entries
+    );
+    return c.json({ ok: true, ...result });
+  });
+
+  app.get("/api/config/rules", async (c) => {
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const rules = await configManager.listRules(parsedProject.data);
+    return c.json({ project: parsedProject.data, rules });
+  });
+
+  app.put("/api/config/rules", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = PutRuleRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const rule = await configManager.writeRule(
+      parsed.data.project,
+      parsed.data.path,
+      parsed.data.content
+    );
+    return c.json({ ok: true, rule });
+  });
+
+  app.delete("/api/config/rules", async (c) => {
+    let project = c.req.query("project");
+    let path = c.req.query("path");
+    if (!project || !path) {
+      const rawBody = await c.req.json().catch(() => null);
+      const parsed = DeleteRuleRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json({ error: "Parameters 'project' and 'path' are required." }, 400);
+      }
+      project = parsed.data.project;
+      path = parsed.data.path;
+    } else {
+      const parsed = DeleteRuleRequestSchema.safeParse({ project, path });
+      if (!parsed.success) {
+        return c.json({ error: "Invalid rule delete parameters." }, 400);
+      }
+      project = parsed.data.project;
+      path = parsed.data.path;
+    }
+    const result = await configManager.deleteRule(project, path);
+    return c.json({ ok: true, ...result });
+  });
+
+  app.get("/api/config/mcp", async (c) => {
+    const result = await configManager.readMcpConfig();
+    return c.json(result);
+  });
+
+  app.put("/api/config/mcp", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== "object") {
+      return c.json({ error: "Request body must be a valid JSON object." }, 400);
+    }
+    const result = await configManager.writeMcpConfig(rawBody);
+    return c.json(result);
   });
 
   // Never let unknown /api/* requests fall through to HTML placeholder or static files

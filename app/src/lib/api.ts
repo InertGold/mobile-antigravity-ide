@@ -1,6 +1,9 @@
 import type {
+  AllowedEnvFile,
   CheckpointPreviewResponse,
   CheckpointRecord,
+  EnvConfigResponse,
+  EnvEntry,
   EventsPageResponse,
   FileEntry,
   FileReadResponse,
@@ -8,7 +11,13 @@ import type {
   GitDiffResponse,
   GitStatusResponse,
   HealthResponse,
+  ManagedProcessInfo,
+  McpConfig,
+  McpConfigResponse,
+  ProcessLogEntry,
+  ProcessScriptsResponse,
   ProjectRecord,
+  RuleFileRecord,
   SessionRecord,
   SessionRewoundPayload,
   UsageResponse,
@@ -223,6 +232,116 @@ export async function gitPull(
   return requestJson("/api/git/pull", {
     method: "POST",
     body: JSON.stringify({ project: projectName }),
+  });
+}
+
+// ---------- Phase 1B: Processes & Visual Config ----------
+
+export async function fetchProcessScripts(projectName: string): Promise<ProcessScriptsResponse> {
+  const params = new URLSearchParams({ project: projectName });
+  return requestJson<ProcessScriptsResponse>(`/api/processes/scripts?${params}`);
+}
+
+export async function fetchProcesses(projectName?: string): Promise<ManagedProcessInfo[]> {
+  const url = projectName
+    ? `/api/processes?${new URLSearchParams({ project: projectName })}`
+    : "/api/processes";
+  const res = await requestJson<{ processes: ManagedProcessInfo[] }>(url);
+  return res.processes;
+}
+
+export async function startProcess(input: {
+  project: string;
+  script?: string;
+  command?: string;
+  label?: string;
+}): Promise<ManagedProcessInfo> {
+  const res = await requestJson<{ process: ManagedProcessInfo }>("/api/processes/start", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return res.process;
+}
+
+export async function stopProcess(id: string): Promise<ManagedProcessInfo> {
+  const res = await requestJson<{ ok: true; process: ManagedProcessInfo }>(
+    `/api/processes/${encodeURIComponent(id)}/stop`,
+    { method: "POST" }
+  );
+  return res.process;
+}
+
+export async function restartProcess(id: string): Promise<ManagedProcessInfo> {
+  const res = await requestJson<{ ok: true; process: ManagedProcessInfo }>(
+    `/api/processes/${encodeURIComponent(id)}/restart`,
+    { method: "POST" }
+  );
+  return res.process;
+}
+
+export async function fetchProcessLogs(
+  id: string,
+  tail = 200
+): Promise<{ id: string; status: string; logs: ProcessLogEntry[]; detectedPorts: number[] }> {
+  const params = new URLSearchParams({ tail: String(tail) });
+  return requestJson(`/api/processes/${encodeURIComponent(id)}/logs?${params}`);
+}
+
+export async function fetchEnvConfig(
+  projectName: string,
+  file: AllowedEnvFile
+): Promise<EnvConfigResponse> {
+  const params = new URLSearchParams({ project: projectName, file });
+  return requestJson<EnvConfigResponse>(`/api/config/env?${params}`);
+}
+
+export async function saveEnvConfig(
+  projectName: string,
+  file: AllowedEnvFile,
+  entries: EnvEntry[]
+): Promise<EnvConfigResponse & { ok: true }> {
+  return requestJson("/api/config/env", {
+    method: "PUT",
+    body: JSON.stringify({ project: projectName, file, entries }),
+  });
+}
+
+export async function fetchRulesConfig(projectName: string): Promise<RuleFileRecord[]> {
+  const params = new URLSearchParams({ project: projectName });
+  const res = await requestJson<{ rules: RuleFileRecord[] }>(`/api/config/rules?${params}`);
+  return res.rules;
+}
+
+export async function saveRuleConfig(
+  projectName: string,
+  path: string,
+  content: string
+): Promise<RuleFileRecord> {
+  const res = await requestJson<{ ok: true; rule: RuleFileRecord }>("/api/config/rules", {
+    method: "PUT",
+    body: JSON.stringify({ project: projectName, path, content }),
+  });
+  return res.rule;
+}
+
+export async function deleteRuleConfig(
+  projectName: string,
+  path: string
+): Promise<{ ok: true; path: string; deleted: true }> {
+  const params = new URLSearchParams({ project: projectName, path });
+  return requestJson(`/api/config/rules?${params}`, { method: "DELETE" });
+}
+
+export async function fetchMcpConfig(): Promise<McpConfigResponse> {
+  return requestJson<McpConfigResponse>("/api/config/mcp");
+}
+
+export async function saveMcpConfig(
+  config: McpConfig
+): Promise<{ ok: true; path: string; config: McpConfig }> {
+  return requestJson("/api/config/mcp", {
+    method: "PUT",
+    body: JSON.stringify(config),
   });
 }
 

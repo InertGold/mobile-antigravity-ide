@@ -26,15 +26,21 @@ async function runCommandWithTimeout(
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
+    detached: true,
   });
 
   let timer: Timer | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       try {
-        proc.kill();
+        // Kill the entire process group cleanly so CLI children never linger
+        process.kill(-proc.pid, "SIGKILL");
       } catch {
-        // ignore kill race
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore kill race
+        }
       }
       reject(new Error(`Command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -67,7 +73,7 @@ export class AgyCliService {
     this.agyBin = options.agyBin;
     this.authCacheTtlMs = options.authCacheTtlMs;
     this.usageCacheTtlMs = options.usageCacheTtlMs;
-    this.commandTimeoutMs = options.commandTimeoutMs ?? 15_000;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? 25_000;
   }
 
   /**
@@ -109,7 +115,8 @@ export class AgyCliService {
   }
 
   /**
-   * Runs `agy usage --json` with a 60s in-memory cache and single-flight deduplication.
+   * Runs `agy usage --json` with a 60s in-memory cache, single-flight deduplication,
+   * and graceful stale-cache fallback on timeout or transient failures.
    */
   async getUsage(): Promise<UsageResponse> {
     const now = Date.now();
@@ -117,6 +124,7 @@ export class AgyCliService {
       return {
         ...this.usageCache.value,
         cached: true,
+        stale: false,
       };
     }
     if (this.usageInFlight) {
@@ -125,40 +133,53 @@ export class AgyCliService {
     }
 
     this.usageInFlight = (async () => {
-      const { exitCode, stdout } = await runCommandWithTimeout(
-        [this.agyBin, "usage", "--json"],
-        this.commandTimeoutMs
-      );
-      if (exitCode !== 0) {
-        throw new Error(`agy usage exited with status ${exitCode}`);
+      try {
+        const { exitCode, stdout } = await runCommandWithTimeout(
+          [this.agyBin, "usage", "--json"],
+          this.commandTimeoutMs
+        );
+        if (exitCode !== 0) {
+          throw new Error(`agy usage exited with status ${exitCode}`);
+        }
+        const parsed = JSON.parse(stdout) as Record<string, unknown>;
+        const fetchedAtMs = Date.now();
+        const expiresAtMs = fetchedAtMs + this.usageCacheTtlMs;
+
+        // Whitelist non-PII structured quota fields explicitly
+        const responseText =
+          typeof parsed.response === "string" ? redactSensitive(parsed.response) : "";
+        const payload: UsageResponse = {
+          cached: false,
+          stale: false,
+          fetchedAt: new Date(fetchedAtMs).toISOString(),
+          expiresAt: new Date(expiresAtMs).toISOString(),
+          data: {
+            status: typeof parsed.status === "string" ? parsed.status : "UNKNOWN",
+            response: responseText,
+            usage:
+              parsed.usage && typeof parsed.usage === "object"
+                ? (parsed.usage as Record<string, unknown>)
+                : {},
+            command:
+              parsed.command && typeof parsed.command === "object"
+                ? (parsed.command as Record<string, unknown>)
+                : {},
+          },
+        };
+
+        this.usageCache = { value: payload, expiresAtMs };
+        return payload;
+      } catch (err) {
+        if (this.usageCache) {
+          return {
+            ...this.usageCache.value,
+            cached: true,
+            stale: true,
+            staleReason: redactSensitive(err instanceof Error ? err.message : "Refresh failed"),
+          };
+        }
+        throw err;
       }
-      const parsed = JSON.parse(stdout) as Record<string, unknown>;
-      const fetchedAtMs = Date.now();
-      const expiresAtMs = fetchedAtMs + this.usageCacheTtlMs;
-
-      // Whitelist non-PII structured quota fields explicitly
-      const responseText =
-        typeof parsed.response === "string" ? redactSensitive(parsed.response) : "";
-      const payload: UsageResponse = {
-        cached: false,
-        fetchedAt: new Date(fetchedAtMs).toISOString(),
-        expiresAt: new Date(expiresAtMs).toISOString(),
-        data: {
-          status: typeof parsed.status === "string" ? parsed.status : "UNKNOWN",
-          response: responseText,
-          usage:
-            parsed.usage && typeof parsed.usage === "object"
-              ? (parsed.usage as Record<string, unknown>)
-              : {},
-          command:
-            parsed.command && typeof parsed.command === "object"
-              ? (parsed.command as Record<string, unknown>)
-              : {},
-        },
-      };
-
-      this.usageCache = { value: payload, expiresAtMs };
-      return payload;
     })();
 
     try {
