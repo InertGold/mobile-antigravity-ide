@@ -10,6 +10,7 @@
     "test:replay": "bun run scripts/test-ws-replay.ts",
     "test:permission": "bun run scripts/test-permission.ts",
     "test:security": "bun run scripts/test-api-security.ts",
+    "test:phase1a": "bun run scripts/test-phase1a.ts",
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {

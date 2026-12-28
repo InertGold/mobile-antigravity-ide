@@ -3,6 +3,7 @@ import { Code2, GitCompareArrows, MessageSquareText } from "lucide-react";
 import { ChatTab } from "./components/ChatTab.tsx";
 import { CodeTab } from "./components/CodeTab.tsx";
 import { DiffsPreviewTab } from "./components/DiffsPreviewTab.tsx";
+import { GitSheet } from "./components/GitSheet.tsx";
 import { NewProjectModal } from "./components/NewProjectModal.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import { deriveSessionView } from "./lib/events.ts";
@@ -69,11 +70,12 @@ export function App() {
           <DiffsPreviewTab />
         </div>
 
-        {/* Transient toast */}
+        {/* Transient top banner toast (never covers Code symbol bar or Chat composer) */}
         {toast && (
           <div
             role="status"
-            className={`pointer-events-none fixed left-1/2 -translate-x-1/2 bottom-[72px] z-50 max-w-[90vw] px-3.5 py-2 rounded-xl text-[12px] font-medium shadow-xl border ${
+            data-testid="top-toast-banner"
+            className={`pointer-events-none fixed left-1/2 -translate-x-1/2 top-[54px] z-50 max-w-[92vw] px-3.5 py-2 rounded-xl text-[12px] font-medium shadow-xl border ${
               toast.kind === "ok"
                 ? "bg-elevated border-ok/40 text-ok"
                 : toast.kind === "err"
@@ -133,6 +135,7 @@ export function App() {
       </nav>
 
       <NewProjectModal />
+      <GitSheet />
     </div>
   );
 }

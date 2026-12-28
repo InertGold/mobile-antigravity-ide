@@ -12,6 +12,7 @@ export interface BridgeConfig {
   host: string;
   projectsRoot: string;
   dbPath: string;
+  checkpointsDir: string;
   appDistDir: string;
   agyBin: string;
   permissionTimeoutMs: number;
@@ -33,6 +34,7 @@ export function loadConfig(): BridgeConfig {
     host: process.env.HOST || "0.0.0.0",
     projectsRoot: resolve(process.env.PROJECTS_ROOT || "/home/vscode/projects"),
     dbPath: resolve(process.env.BRIDGE_DB_PATH || `${home}/.mobile-agy-ide/state.db`),
+    checkpointsDir: resolve(process.env.CHECKPOINTS_DIR || `${home}/.mobile-agy-ide/checkpoints`),
     appDistDir: resolve(process.env.APP_DIST_DIR || `${repoRoot}/app/dist`),
     agyBin: process.env.AGY_BIN || "agy",
     permissionTimeoutMs: parsePositiveInt(process.env.PERMISSION_TIMEOUT_MS, 5 * 60_000),

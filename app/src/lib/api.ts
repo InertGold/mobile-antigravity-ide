@@ -1,11 +1,16 @@
 import type {
+  CheckpointPreviewResponse,
+  CheckpointRecord,
   EventsPageResponse,
   FileEntry,
   FileReadResponse,
   FileWriteResponse,
+  GitDiffResponse,
+  GitStatusResponse,
   HealthResponse,
   ProjectRecord,
   SessionRecord,
+  SessionRewoundPayload,
   UsageResponse,
 } from "../types.ts";
 
@@ -87,6 +92,137 @@ export async function saveFile(
   return requestJson<FileWriteResponse>("/api/file", {
     method: "PUT",
     body: JSON.stringify({ projectId, path, content }),
+  });
+}
+
+export async function createFileEntry(
+  projectId: string,
+  path: string,
+  kind: "file" | "dir",
+  content = ""
+): Promise<{ projectId: string; path: string; kind: "file" | "dir"; size: number; modifiedAt: string }> {
+  return requestJson("/api/file/create", {
+    method: "POST",
+    body: JSON.stringify({ projectId, path, kind, ...(kind === "file" ? { content } : {}) }),
+  });
+}
+
+export async function renameFileEntry(
+  projectId: string,
+  from: string,
+  to: string
+): Promise<{ projectId: string; from: string; to: string }> {
+  return requestJson("/api/file/rename", {
+    method: "POST",
+    body: JSON.stringify({ projectId, from, to }),
+  });
+}
+
+export async function deleteFileEntry(
+  projectId: string,
+  path: string
+): Promise<{ projectId: string; path: string; deleted: boolean }> {
+  const params = new URLSearchParams({ projectId, path });
+  return requestJson(`/api/file?${params}`, { method: "DELETE" });
+}
+
+export async function fetchCheckpoints(sessionId: string): Promise<CheckpointRecord[]> {
+  const res = await requestJson<{ checkpoints: CheckpointRecord[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`
+  );
+  return res.checkpoints;
+}
+
+export async function fetchCheckpointPreview(
+  sessionId: string,
+  checkpointId: string
+): Promise<CheckpointPreviewResponse> {
+  return requestJson<CheckpointPreviewResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/preview`
+  );
+}
+
+export async function rewindToCheckpoint(
+  sessionId: string,
+  checkpointId: string
+): Promise<{ ok: true; rewound: SessionRewoundPayload }> {
+  return requestJson<{ ok: true; rewound: SessionRewoundPayload }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/rewind/${encodeURIComponent(checkpointId)}`,
+    { method: "POST" }
+  );
+}
+
+export async function fetchGitStatus(projectName: string): Promise<GitStatusResponse> {
+  const params = new URLSearchParams({ project: projectName });
+  return requestJson<GitStatusResponse>(`/api/git/status?${params}`);
+}
+
+export async function initGitRepo(
+  projectName: string
+): Promise<{ initialized: true; createdGitignore: boolean; status: GitStatusResponse }> {
+  return requestJson("/api/git/init", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName }),
+  });
+}
+
+export async function fetchGitDiff(
+  projectName: string,
+  path?: string,
+  staged?: boolean
+): Promise<GitDiffResponse> {
+  const params = new URLSearchParams({ project: projectName });
+  if (path) params.set("path", path);
+  if (typeof staged === "boolean") params.set("staged", String(staged));
+  return requestJson<GitDiffResponse>(`/api/git/diff?${params}`);
+}
+
+export async function gitStage(
+  projectName: string,
+  input: { paths?: string[]; all?: boolean; action: "stage" | "unstage" }
+): Promise<{ ok: true; status: GitStatusResponse }> {
+  return requestJson("/api/git/stage", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName, ...input }),
+  });
+}
+
+export async function gitCommit(
+  projectName: string,
+  message: string
+): Promise<{ ok: true; commitHash: string; message: string; status: GitStatusResponse }> {
+  return requestJson("/api/git/commit", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName, message }),
+  });
+}
+
+export async function gitBranch(
+  projectName: string,
+  name: string,
+  create = false
+): Promise<{ ok: true; branch: string; status: GitStatusResponse }> {
+  return requestJson("/api/git/branch", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName, name, create }),
+  });
+}
+
+export async function gitPush(
+  projectName: string
+): Promise<{ ok: true; output: string; status: GitStatusResponse }> {
+  return requestJson("/api/git/push", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName }),
+  });
+}
+
+export async function gitPull(
+  projectName: string
+): Promise<{ ok: true; output: string; status: GitStatusResponse }> {
+  return requestJson("/api/git/pull", {
+    method: "POST",
+    body: JSON.stringify({ project: projectName }),
   });
 }
 

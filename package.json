@@ -17,6 +17,7 @@
     "test:replay": "bun run --cwd bridge test:replay",
     "test:permission": "bun run --cwd bridge test:permission",
     "test:security": "bun run --cwd bridge test:security",
+    "test:phase1a": "bun run --cwd bridge test:phase1a",
     "typecheck": "bun run --cwd bridge typecheck && bun run --cwd app typecheck"
   },
   "engines": {

@@ -1,8 +1,10 @@
 import type {
   BridgeEvent,
+  CheckpointRecord,
   FileDiffItem,
   PermissionRequestPayload,
   PermissionResolvedPayload,
+  SessionRewoundPayload,
 } from "../types.ts";
 
 export interface ToolCallItem {
@@ -36,6 +38,14 @@ export type ChatItem =
       kind: "turn_complete";
       stopReason?: string;
       durationMs?: number;
+      checkpoint?: CheckpointRecord;
+      createdAt: number;
+      eventId: number;
+    }
+  | {
+      id: string;
+      kind: "rewound";
+      payload: SessionRewoundPayload;
       createdAt: number;
       eventId: number;
     }
@@ -202,9 +212,40 @@ export function deriveSessionView(events: BridgeEvent[]): DerivedSessionView {
   const pendingById = new Map<string, PermissionRequestPayload>();
   const resolvedIds = new Set<string>();
   const latestDiffByPathAndTool = new Map<string, FileDiffItem>();
+  let currentTurnCheckpoint: CheckpointRecord | undefined;
 
   for (const evt of events) {
     switch (evt.type) {
+      case "checkpoint_created": {
+        const p = asRecord(evt.payload);
+        if (p && typeof p.checkpointId === "string" && typeof p.commitHash === "string") {
+          currentTurnCheckpoint = {
+            checkpointId: p.checkpointId,
+            sessionId: typeof p.sessionId === "string" ? p.sessionId : evt.session_id,
+            project: typeof p.project === "string" ? p.project : "",
+            projectId: typeof p.projectId === "string" ? p.projectId : "",
+            commitHash: p.commitHash,
+            promptPreview: typeof p.promptPreview === "string" ? p.promptPreview : "",
+            createdAt: typeof p.createdAt === "number" ? p.createdAt : evt.created_at,
+          };
+        }
+        break;
+      }
+
+      case "session_rewound": {
+        const p = evt.payload as SessionRewoundPayload;
+        if (p && typeof p.checkpointId === "string") {
+          items.push({
+            id: `rw-${evt.event_id}`,
+            kind: "rewound",
+            payload: p,
+            createdAt: evt.created_at,
+            eventId: evt.event_id,
+          });
+        }
+        break;
+      }
+
       case "user_prompt": {
         const p = asRecord(evt.payload);
         const text = typeof p?.text === "string" ? p.text : "";
@@ -335,9 +376,11 @@ export function deriveSessionView(events: BridgeEvent[]): DerivedSessionView {
           kind: "turn_complete",
           stopReason: typeof p?.stopReason === "string" ? p.stopReason : undefined,
           durationMs: typeof p?.durationMs === "number" ? p.durationMs : undefined,
+          checkpoint: currentTurnCheckpoint,
           createdAt: evt.created_at,
           eventId: evt.event_id,
         });
+        currentTurnCheckpoint = undefined;
         break;
       }
 
@@ -350,6 +393,7 @@ export function deriveSessionView(events: BridgeEvent[]): DerivedSessionView {
           createdAt: evt.created_at,
           eventId: evt.event_id,
         });
+        currentTurnCheckpoint = undefined;
         break;
       }
 

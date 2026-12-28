@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderPlus, Gauge, Plus, RefreshCw } from "lucide-react";
+import { ChevronDown, FolderPlus, Gauge, GitBranch, Plus, RefreshCw } from "lucide-react";
 import { parseQuotaFromUsage } from "../lib/api.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
 
@@ -9,6 +9,8 @@ export function TopBar() {
   const selectProject = useIdeStore((s) => s.selectProject);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
   const wsState = useIdeStore((s) => s.wsState);
+  const gitStatus = useIdeStore((s) => s.gitStatus);
+  const setGitSheetOpen = useIdeStore((s) => s.setGitSheetOpen);
   const usage = useIdeStore((s) => s.usage);
   const usageLoading = useIdeStore((s) => s.usageLoading);
   const refreshUsage = useIdeStore((s) => s.refreshUsage);
@@ -37,25 +39,32 @@ export function TopBar() {
   const wsBadge =
     wsState === "connected"
       ? { label: "Connected", dot: "bg-ok", text: "text-ok", ring: "border-ok/30 bg-ok/10" }
-      : wsState === "reconnecting"
+      : wsState === "ready"
         ? {
-            label: "Reconnecting",
-            dot: "bg-warn animate-pulse",
-            text: "text-warn",
-            ring: "border-warn/30 bg-warn/10",
+            label: "Ready",
+            dot: "bg-teal-400",
+            text: "text-teal-300",
+            ring: "border-teal-400/30 bg-teal-400/10",
           }
-        : {
-            label: "Offline",
-            dot: "bg-ink-dim",
-            text: "text-ink-muted",
-            ring: "border-line bg-elevated",
-          };
+        : wsState === "reconnecting"
+          ? {
+              label: "Reconnecting",
+              dot: "bg-warn animate-pulse",
+              text: "text-warn",
+              ring: "border-warn/30 bg-warn/10",
+            }
+          : {
+              label: "Offline",
+              dot: "bg-err",
+              text: "text-err",
+              ring: "border-err/30 bg-err/10",
+            };
 
   return (
     <header className="pt-safe shrink-0 bg-surface border-b border-line z-30">
-      <div className="h-12 px-2.5 flex items-center justify-between gap-1.5 w-full overflow-visible">
+      <div className="h-12 px-2 flex items-center justify-between gap-1 w-full overflow-visible">
         {/* Project selector */}
-        <div className="relative flex-1 min-w-0 max-w-[172px]" ref={menuRef}>
+        <div className="relative flex-1 min-w-0 max-w-[122px]" ref={menuRef}>
           <button
             type="button"
             onClick={() => {
@@ -63,10 +72,10 @@ export function TopBar() {
               setQuotaOpen(false);
             }}
             data-testid="project-selector"
-            className="w-full h-8 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong flex items-center justify-between gap-1.5 text-left transition-colors"
+            className="w-full h-8 px-2 rounded-lg bg-elevated border border-line hover:border-line-strong flex items-center justify-between gap-1 text-left transition-colors"
             aria-label="Select project"
           >
-            <span className="text-[12.5px] font-medium text-ink truncate">
+            <span className="text-[12px] font-medium text-ink truncate">
               {activeProject ? activeProject.name : "No project"}
             </span>
             <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
@@ -129,7 +138,36 @@ export function TopBar() {
         </div>
 
         {/* Right compact status pills */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Git badge/button */}
+          {activeProject && (
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setQuotaOpen(false);
+                setGitSheetOpen(true);
+              }}
+              data-testid="git-badge-btn"
+              className="h-7 px-1.5 rounded-full bg-elevated border border-line hover:border-line-strong flex items-center gap-1 text-[10.5px] font-medium text-ink transition-colors whitespace-nowrap max-w-[92px]"
+              title="Open Git Control"
+              aria-label="Open Git control sheet"
+            >
+              <GitBranch className="w-3 h-3 text-accent shrink-0" />
+              <span className="truncate font-mono max-w-[46px]">
+                {gitStatus?.initialized ? gitStatus.branch || "HEAD" : "Git"}
+              </span>
+              {gitStatus && gitStatus.dirtyCount > 0 && (
+                <span
+                  data-testid="git-dirty-count"
+                  className="min-w-[15px] h-[15px] px-1 rounded-full bg-warn/20 text-warn text-[9.5px] font-bold flex items-center justify-center tabular-nums leading-none shrink-0"
+                >
+                  {gitStatus.dirtyCount}
+                </span>
+              )}
+            </button>
+          )}
+
           {/* Quota pill */}
           <div className="relative" ref={quotaRef}>
             <button
@@ -139,10 +177,10 @@ export function TopBar() {
                 setMenuOpen(false);
               }}
               data-testid="quota-pill"
-              className="h-7 px-2 rounded-full bg-elevated border border-line flex items-center gap-1 text-[11px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
+              className="h-7 px-1.5 rounded-full bg-elevated border border-line flex items-center gap-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
               title="Remaining quota (5h / weekly)"
             >
-              <Gauge className="w-3 h-3 text-accent shrink-0" />
+              <Gauge className="w-3 h-3 text-accent shrink-0 mr-0.5" />
               <span className="tabular-nums text-ink">
                 {quota.fiveHourPct !== null ? `${quota.fiveHourPct}%` : "—"}
               </span>
@@ -179,7 +217,7 @@ export function TopBar() {
           {/* WebSocket status pill */}
           <span
             data-testid="ws-status-pill"
-            className={`h-7 px-2 rounded-full border flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap ${wsBadge.ring} ${wsBadge.text}`}
+            className={`h-7 px-1.5 rounded-full border flex items-center gap-1 text-[10.5px] font-medium whitespace-nowrap ${wsBadge.ring} ${wsBadge.text}`}
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wsBadge.dot}`} />
             {wsBadge.label}

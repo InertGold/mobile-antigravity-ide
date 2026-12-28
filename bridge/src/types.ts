@@ -18,6 +18,8 @@ export type StoredEventType =
   | "session_status"
   | "turn_complete"
   | "turn_error"
+  | "checkpoint_created"
+  | "session_rewound"
   | string;
 
 export interface ProjectRecord {
@@ -73,6 +75,136 @@ export const PutFileRequestSchema = z.object({
   path: z.string().min(1),
   content: z.string(),
 });
+
+export const CreateFileRequestSchema = z.object({
+  projectId: z.string().min(1),
+  path: z.string().min(1),
+  kind: z.enum(["file", "dir"]).default("file"),
+  content: z.string().optional(),
+});
+
+export const RenameFileRequestSchema = z.object({
+  projectId: z.string().min(1),
+  from: z.string().min(1),
+  to: z.string().min(1),
+});
+
+export const DeleteFileRequestSchema = z.object({
+  projectId: z.string().min(1),
+  path: z.string().min(1),
+});
+
+export const GitProjectRefSchema = z.object({
+  project: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
+}).refine((v) => Boolean(v.project || v.projectId), {
+  message: "Either 'project' or 'projectId' is required.",
+});
+
+export const GitStageRequestSchema = z.object({
+  project: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
+  paths: z.array(z.string().min(1)).optional(),
+  all: z.boolean().optional(),
+  action: z.enum(["stage", "unstage"]).default("stage"),
+}).refine((v) => Boolean(v.project || v.projectId), {
+  message: "Either 'project' or 'projectId' is required.",
+}).refine((v) => v.all === true || (Array.isArray(v.paths) && v.paths.length > 0), {
+  message: "Provide 'paths' or set 'all: true'.",
+});
+
+export const GitCommitRequestSchema = z.object({
+  project: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
+  message: z.string().trim().min(1, "Commit message is required.").max(4000),
+}).refine((v) => Boolean(v.project || v.projectId), {
+  message: "Either 'project' or 'projectId' is required.",
+});
+
+export const GitBranchRequestSchema = z.object({
+  project: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
+  name: z.string().trim().min(1, "Branch name is required.").max(128),
+  create: z.boolean().optional().default(false),
+}).refine((v) => Boolean(v.project || v.projectId), {
+  message: "Either 'project' or 'projectId' is required.",
+});
+
+export interface CheckpointRecord {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  projectId: string;
+  commitHash: string;
+  promptPreview: string;
+  createdAt: number;
+}
+
+export interface CheckpointPreviewFile {
+  path: string;
+  action: "modify" | "restore" | "delete";
+}
+
+export interface CheckpointPreviewResponse {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  commitHash: string;
+  promptPreview: string;
+  createdAt: number;
+  files: CheckpointPreviewFile[];
+  summary: {
+    modify: number;
+    restore: number;
+    delete: number;
+  };
+}
+
+export interface SessionRewoundPayload {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  commitHash: string;
+  promptPreview: string;
+  modifiedFiles: string[];
+  restoredFiles: string[];
+  deletedFiles: string[];
+  rewoundAt: number;
+}
+
+export interface GitFileStatus {
+  path: string;
+  status: string;
+  oldPath?: string;
+  sensitive?: boolean;
+}
+
+export interface GitStatusResponse {
+  project: string;
+  projectId: string;
+  initialized: boolean;
+  branch: string | null;
+  detached: boolean;
+  branches: string[];
+  staged: GitFileStatus[];
+  unstaged: GitFileStatus[];
+  untracked: GitFileStatus[];
+  ahead: number;
+  behind: number;
+  hasRemote: boolean;
+  dirtyCount: number;
+}
+
+export interface GitDiffResponse {
+  project: string;
+  projectId: string;
+  path: string | null;
+  staged: boolean;
+  unifiedDiff: string;
+  oldText: string;
+  newText: string;
+  truncated: boolean;
+}
 
 export const CreateSessionRequestSchema = z.object({
   projectId: z.string().min(1),

@@ -1,4 +1,4 @@
-import { get, set } from "idb-keyval";
+import { del, get, keys, set } from "idb-keyval";
 import type { FileEntry, FileReadResponse } from "../types.ts";
 
 const LAST_EVENT_PREFIX = "agy:last_event_id:";
@@ -42,6 +42,29 @@ export async function setCachedFile(file: FileReadResponse): Promise<void> {
     await set(`${FILE_CACHE_PREFIX}${file.projectId}:${file.path}`, file);
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+export async function removeCachedFile(projectId: string, path: string): Promise<void> {
+  try {
+    await del(`${FILE_CACHE_PREFIX}${projectId}:${path}`);
+  } catch {
+    // ignore
+  }
+}
+
+export async function removeCachedFilesByPrefix(projectId: string, prefixPath: string): Promise<void> {
+  try {
+    const exactKey = `${FILE_CACHE_PREFIX}${projectId}:${prefixPath}`;
+    const dirPrefix = `${FILE_CACHE_PREFIX}${projectId}:${prefixPath}/`;
+    const allKeys = await keys();
+    for (const k of allKeys) {
+      if (typeof k === "string" && (k === exactKey || k.startsWith(dirPrefix))) {
+        await del(k);
+      }
+    }
+  } catch {
+    // ignore
   }
 }
 

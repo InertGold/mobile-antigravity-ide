@@ -1,18 +1,34 @@
 import { Hono } from "hono";
 import { serveStatic, upgradeWebSocket } from "@hono/bun";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { AcpSessionManager, BridgeSessionError } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
 import { redactSensitive, type BridgeConfig } from "./config.ts";
 import type { EventStore } from "./db/store.ts";
-import { PathJailError, resolveInProjectJail, resolveProjectDir } from "./fs/jail.ts";
+import {
+  assertNotProtectedPath,
+  PathJailError,
+  resolveInProjectJail,
+  resolveNoFollowInProjectJail,
+  resolveProjectDir,
+} from "./fs/jail.ts";
+import { CheckpointNotFoundError, ShadowCheckpointManager } from "./git/checkpoints.ts";
+import { GitServiceError, JailedGitService } from "./git/service.ts";
 import {
   BRIDGE_VERSION,
+  CreateFileRequestSchema,
   CreateProjectRequestSchema,
   CreateSessionRequestSchema,
+  DeleteFileRequestSchema,
+  GitBranchRequestSchema,
+  GitCommitRequestSchema,
+  GitProjectRefSchema,
+  GitStageRequestSchema,
+  ProjectNameSchema,
   PutFileRequestSchema,
+  RenameFileRequestSchema,
   WsClientMessageSchema,
   type EventsPageResponse,
   type FileEntry,
@@ -31,6 +47,8 @@ export interface BridgeAppDeps {
   hub: WsHub;
   sessions: AcpSessionManager;
   cli: AgyCliService;
+  checkpoints: ShadowCheckpointManager;
+  git: JailedGitService;
 }
 
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number | null {
@@ -138,19 +156,54 @@ async function syncProjectsFromDisk(config: BridgeConfig, store: EventStore) {
 }
 
 export function createBridgeApp(deps: BridgeAppDeps): Hono {
-  const { config, store, hub, sessions, cli } = deps;
+  const { config, store, hub, sessions, cli, checkpoints, git } = deps;
   const app = new Hono();
 
   app.onError((err, c) => {
     if (err instanceof PathJailError) {
       return c.json({ error: err.message }, err.status);
     }
+    if (err instanceof CheckpointNotFoundError) {
+      return c.json({ error: err.message, code: "CHECKPOINT_NOT_FOUND" }, 404);
+    }
+    if (err instanceof GitServiceError) {
+      return c.json({ ok: false, error: err.message, code: err.code }, err.status as 400 | 401 | 404 | 409 | 500 | 502 | 504);
+    }
     if (err instanceof BridgeSessionError) {
-      return c.json({ error: err.message, code: err.code }, err.status as 400 | 404 | 409 | 429 | 502);
+      return c.json({ error: err.message, code: err.code }, err.status as 400 | 404 | 409 | 429 | 500 | 502);
     }
     const safeMessage = redactSensitive(err instanceof Error ? err.message : "Internal server error");
     return c.json({ error: safeMessage }, 500);
   });
+
+  async function resolveProjectByRef(ref: { project?: string; projectId?: string }) {
+    if (ref.projectId) {
+      const byId = store.getProjectById(ref.projectId);
+      if (!byId) throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+      const realPath = await resolveProjectDir(config.projectsRoot, byId.path);
+      return { project: byId, realPath };
+    }
+
+    const nameParsed = ProjectNameSchema.safeParse(ref.project);
+    if (!nameParsed.success) {
+      throw new PathJailError("Invalid project name.", 400);
+    }
+
+    await syncProjectsFromDisk(config, store);
+    const candidate = join(config.projectsRoot, nameParsed.data);
+    let realPath: string;
+    try {
+      realPath = await resolveProjectDir(config.projectsRoot, candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+      }
+      throw err;
+    }
+
+    const project = store.upsertProject(nameParsed.data, realPath);
+    return { project, realPath };
+  }
 
   // Security headers for same-origin serving
   app.use("*", async (c, next) => {
@@ -224,14 +277,23 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
 
     const realDir = await resolveProjectDir(config.projectsRoot, targetDir);
 
-    // Best-effort lightweight git init (no error if git repo already initialized)
-    const gitInit = Bun.spawn(["git", "init", "-q"], {
+    // Best-effort lightweight git init defaulting to 'main' branch
+    let gitInit = Bun.spawn(["git", "init", "-q", "-b", "main"], {
       cwd: realDir,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
     });
-    await gitInit.exited.catch(() => undefined);
+    const initExit = await gitInit.exited.catch(() => 1);
+    if (initExit !== 0) {
+      gitInit = Bun.spawn(["git", "init", "-q"], {
+        cwd: realDir,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await gitInit.exited.catch(() => undefined);
+    }
 
     const project = store.upsertProject(parsed.data.name, realDir);
     return c.json({ project }, 201);
@@ -352,6 +414,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       allowEmpty: false,
       mustExist: false,
     });
+    assertNotProtectedPath(resolved.relPath, "write");
 
     await mkdir(dirname(resolved.absPath), { recursive: true });
     // Re-verify parent directory remains inside project root after mkdir
@@ -376,6 +439,306 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       size: info.size,
       modifiedAt: info.mtime.toISOString(),
     });
+  });
+
+  app.post("/api/file/create", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = CreateFileRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid file create request.", details: parsed.error.issues }, 400);
+    }
+
+    const content = parsed.data.content ?? "";
+    if (parsed.data.kind === "file" && Buffer.byteLength(content, "utf8") > config.maxFileBytes) {
+      return c.json({ error: `Content exceeds maximum allowed size (${config.maxFileBytes} bytes).` }, 413);
+    }
+
+    const project = store.getProjectById(parsed.data.projectId);
+    if (!project) {
+      return c.json({ error: "Project not found." }, 404);
+    }
+
+    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    const resolved = await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.path, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+    assertNotProtectedPath(resolved.relPath, "create");
+
+    // Reject if target already exists
+    let alreadyExists = false;
+    try {
+      await lstat(resolved.absPath);
+      alreadyExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    if (alreadyExists) {
+      return c.json({ error: `Path '${resolved.relPath}' already exists.` }, 409);
+    }
+
+    if (parsed.data.kind === "dir") {
+      await mkdir(resolved.absPath, { recursive: true });
+      await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.path, {
+        allowEmpty: false,
+        mustExist: true,
+      });
+      const info = await lstat(resolved.absPath);
+      return c.json(
+        {
+          projectId: project.id,
+          path: resolved.relPath,
+          kind: "dir",
+          size: 0,
+          modifiedAt: info.mtime.toISOString(),
+        },
+        201
+      );
+    }
+
+    await mkdir(dirname(resolved.absPath), { recursive: true });
+    await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.path, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+
+    const tempPath = join(dirname(resolved.absPath), `.bridge-tmp-${crypto.randomUUID()}`);
+    try {
+      await writeFile(tempPath, content, "utf8");
+      await rename(tempPath, resolved.absPath);
+    } catch (err) {
+      await unlink(tempPath).catch(() => undefined);
+      throw err;
+    }
+
+    const info = await stat(resolved.absPath);
+    return c.json(
+      {
+        projectId: project.id,
+        path: resolved.relPath,
+        kind: "file",
+        size: info.size,
+        modifiedAt: info.mtime.toISOString(),
+      },
+      201
+    );
+  });
+
+  app.post("/api/file/rename", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = RenameFileRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid file rename request.", details: parsed.error.issues }, 400);
+    }
+
+    const project = store.getProjectById(parsed.data.projectId);
+    if (!project) {
+      return c.json({ error: "Project not found." }, 404);
+    }
+
+    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    let fromResolved: { absPath: string; relPath: string };
+    try {
+      fromResolved = await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.from, {
+        allowEmpty: false,
+        mustExist: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return c.json({ error: "Source path not found." }, 404);
+      }
+      throw err;
+    }
+    assertNotProtectedPath(fromResolved.relPath, "rename");
+
+    const toResolved = await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.to, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+    assertNotProtectedPath(toResolved.relPath, "rename into");
+
+    if (fromResolved.relPath === toResolved.relPath) {
+      return c.json({ projectId: project.id, from: fromResolved.relPath, to: toResolved.relPath });
+    }
+    if (toResolved.relPath.startsWith(`${fromResolved.relPath}/`)) {
+      return c.json({ error: "Cannot move a directory into itself." }, 400);
+    }
+
+    let destExists = false;
+    try {
+      await lstat(toResolved.absPath);
+      destExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    if (destExists) {
+      return c.json({ error: `Destination '${toResolved.relPath}' already exists.` }, 409);
+    }
+
+    await mkdir(dirname(toResolved.absPath), { recursive: true });
+    await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.to, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+
+    await rename(fromResolved.absPath, toResolved.absPath);
+    return c.json({
+      projectId: project.id,
+      from: fromResolved.relPath,
+      to: toResolved.relPath,
+    });
+  });
+
+  app.delete("/api/file", async (c) => {
+    let projectId = c.req.query("projectId");
+    let relPath = c.req.query("path");
+    if (!projectId || !relPath) {
+      const rawBody = await c.req.json().catch(() => null);
+      const parsed = DeleteFileRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json({ error: "Parameters 'projectId' and 'path' are required." }, 400);
+      }
+      projectId = parsed.data.projectId;
+      relPath = parsed.data.path;
+    }
+
+    const project = store.getProjectById(projectId);
+    if (!project) {
+      return c.json({ error: "Project not found." }, 404);
+    }
+
+    // Explicitly check raw path for root or .git before filesystem lookups
+    const rawTrimmed = relPath.trim();
+    if (rawTrimmed === "" || rawTrimmed === "." || rawTrimmed === "/") {
+      return c.json({ error: "Cannot delete project root." }, 403);
+    }
+
+    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    let resolved: { absPath: string; relPath: string };
+    try {
+      resolved = await resolveNoFollowInProjectJail(projectRealRoot, relPath, {
+        allowEmpty: false,
+        mustExist: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return c.json({ error: "Path not found." }, 404);
+      }
+      throw err;
+    }
+    assertNotProtectedPath(resolved.relPath, "delete");
+
+    await rm(resolved.absPath, { recursive: true, force: false });
+    return c.json({
+      projectId: project.id,
+      path: resolved.relPath,
+      deleted: true,
+    });
+  });
+
+  // ---------- Jailed Git Control API ----------
+
+  app.get("/api/git/status", async (c) => {
+    const project = c.req.query("project") || undefined;
+    const projectId = c.req.query("projectId") || undefined;
+    const parsed = GitProjectRefSchema.safeParse({ project, projectId });
+    if (!parsed.success) {
+      return c.json({ error: "Query parameter 'project' or 'projectId' is required." }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const status = await git.getStatus(proj.name, proj.id, realPath);
+    return c.json(status);
+  });
+
+  app.post("/api/git/init", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitProjectRefSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git init request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const result = await git.initRepo(proj.name, proj.id, realPath);
+    return c.json(result);
+  });
+
+  app.get("/api/git/diff", async (c) => {
+    const project = c.req.query("project") || undefined;
+    const projectId = c.req.query("projectId") || undefined;
+    const parsed = GitProjectRefSchema.safeParse({ project, projectId });
+    if (!parsed.success) {
+      return c.json({ error: "Query parameter 'project' or 'projectId' is required." }, 400);
+    }
+    const diffPath = c.req.query("path") || undefined;
+    const stagedRaw = c.req.query("staged");
+    const stagedFlag = stagedRaw === "true" ? true : stagedRaw === "false" ? false : undefined;
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const diff = await git.getDiff(proj.name, proj.id, realPath, diffPath, stagedFlag);
+    return c.json(diff);
+  });
+
+  app.post("/api/git/stage", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitStageRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git stage request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const status = await git.stage(proj.name, proj.id, realPath, {
+      paths: parsed.data.paths,
+      all: parsed.data.all,
+      action: parsed.data.action,
+    });
+    return c.json({ ok: true, status });
+  });
+
+  app.post("/api/git/commit", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitCommitRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git commit request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const result = await git.commit(proj.name, proj.id, realPath, parsed.data.message);
+    return c.json(result);
+  });
+
+  app.post("/api/git/branch", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitBranchRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git branch request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const result = await git.switchOrCreateBranch(
+      proj.name,
+      proj.id,
+      realPath,
+      parsed.data.name,
+      parsed.data.create
+    );
+    return c.json(result);
+  });
+
+  app.post("/api/git/push", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitProjectRefSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git push request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const result = await git.push(proj.name, proj.id, realPath);
+    return c.json(result);
+  });
+
+  app.post("/api/git/pull", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = GitProjectRefSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid git pull request.", details: parsed.error.issues }, 400);
+    }
+    const { project: proj, realPath } = await resolveProjectByRef(parsed.data);
+    const result = await git.pull(proj.name, proj.id, realPath);
+    return c.json(result);
   });
 
   app.get("/api/sessions", (c) => {
@@ -421,6 +784,49 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       hasMore: page.hasMore,
     };
     return c.json(body);
+  });
+
+  // ---------- Shadow-Git Checkpoints & Turn Rewind API ----------
+
+  app.get("/api/sessions/:id/checkpoints", (c) => {
+    const sessionId = c.req.param("id");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    return c.json({
+      sessionId,
+      checkpoints: checkpoints.listCheckpoints(sessionId),
+    });
+  });
+
+  app.get("/api/sessions/:id/checkpoints/:checkpointId/preview", async (c) => {
+    const sessionId = c.req.param("id");
+    const checkpointId = c.req.param("checkpointId");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    const preview = await checkpoints.previewRewind(sessionId, checkpointId);
+    return c.json(preview);
+  });
+
+  app.post("/api/sessions/:id/rewind/:checkpointId", async (c) => {
+    const sessionId = c.req.param("id");
+    const checkpointId = c.req.param("checkpointId");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    if (sessions.isTurnRunning(sessionId)) {
+      return c.json(
+        { error: "Cannot rewind while a turn is actively running. Cancel it first.", code: "TURN_ALREADY_RUNNING" },
+        409
+      );
+    }
+    const rewound = await checkpoints.rewindToCheckpoint(sessionId, checkpointId);
+    sessions.emitRewound(sessionId, rewound);
+    return c.json({ ok: true, rewound });
   });
 
   // Never let unknown /api/* requests fall through to HTML placeholder or static files

@@ -3,12 +3,23 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
   BridgeEvent,
+  CheckpointRecord,
   ProjectRecord,
   SessionRecord,
   SessionStatus,
   StoredEventRow,
   StoredEventType,
 } from "../types.ts";
+
+interface StoredCheckpointRow {
+  checkpoint_id: string;
+  session_id: string;
+  project: string;
+  project_id: string;
+  commit_hash: string;
+  prompt_preview: string;
+  created_at: number;
+}
 
 export class EventStore {
   readonly db: Database;
@@ -33,6 +44,10 @@ export class EventStore {
   private readonly stmtGetEventsAfter;
   private readonly stmtGetEventsAfterLimit;
   private readonly stmtGetLatestEventId;
+
+  private readonly stmtInsertCheckpoint;
+  private readonly stmtListCheckpointsBySession;
+  private readonly stmtGetCheckpoint;
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -74,6 +89,20 @@ export class EventStore {
 
       CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, event_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        checkpoint_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        commit_hash TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id),
+        FOREIGN KEY (project_id) REFERENCES projects(id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, created_at DESC);
     `);
 
     this.stmtInsertProject = this.db.query<ProjectRecord, [string, string, string, number, number]>(
@@ -171,6 +200,28 @@ export class EventStore {
 
     this.stmtGetLatestEventId = this.db.query<{ latest: number | null }, [string]>(
       `SELECT MAX(event_id) AS latest FROM events WHERE session_id = ?1`
+    );
+
+    this.stmtInsertCheckpoint = this.db.query<
+      StoredCheckpointRow,
+      [string, string, string, string, string, string, number]
+    >(
+      `INSERT INTO checkpoints (checkpoint_id, session_id, project, project_id, commit_hash, prompt_preview, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       RETURNING checkpoint_id, session_id, project, project_id, commit_hash, prompt_preview, created_at`
+    );
+
+    this.stmtListCheckpointsBySession = this.db.query<StoredCheckpointRow, [string]>(
+      `SELECT checkpoint_id, session_id, project, project_id, commit_hash, prompt_preview, created_at
+       FROM checkpoints
+       WHERE session_id = ?1
+       ORDER BY created_at DESC`
+    );
+
+    this.stmtGetCheckpoint = this.db.query<StoredCheckpointRow, [string, string]>(
+      `SELECT checkpoint_id, session_id, project, project_id, commit_hash, prompt_preview, created_at
+       FROM checkpoints
+       WHERE session_id = ?1 AND checkpoint_id = ?2`
     );
   }
 
@@ -286,9 +337,46 @@ export class EventStore {
     return this.stmtGetLatestEventId.get(sessionId)?.latest ?? 0;
   }
 
+  insertCheckpoint(input: CheckpointRecord): CheckpointRecord {
+    const row = this.stmtInsertCheckpoint.get(
+      input.checkpointId,
+      input.sessionId,
+      input.project,
+      input.projectId,
+      input.commitHash,
+      input.promptPreview,
+      input.createdAt
+    );
+    if (!row) {
+      throw new Error(`Failed to persist checkpoint ${input.checkpointId}`);
+    }
+    return mapCheckpointRow(row);
+  }
+
+  listCheckpointsBySession(sessionId: string): CheckpointRecord[] {
+    return this.stmtListCheckpointsBySession.all(sessionId).map(mapCheckpointRow);
+  }
+
+  getCheckpoint(sessionId: string, checkpointId: string): CheckpointRecord | null {
+    const row = this.stmtGetCheckpoint.get(sessionId, checkpointId);
+    return row ? mapCheckpointRow(row) : null;
+  }
+
   close(): void {
     this.db.close(false);
   }
+}
+
+function mapCheckpointRow(row: StoredCheckpointRow): CheckpointRecord {
+  return {
+    checkpointId: row.checkpoint_id,
+    sessionId: row.session_id,
+    project: row.project,
+    projectId: row.project_id,
+    commitHash: row.commit_hash,
+    promptPreview: row.prompt_preview,
+    createdAt: row.created_at,
+  };
 }
 
 function parseEventRow(row: StoredEventRow): BridgeEvent {

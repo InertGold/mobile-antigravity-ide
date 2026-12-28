@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Code2,
   MessageSquarePlus,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -16,7 +17,8 @@ import {
 } from "lucide-react";
 import { deriveSessionView, type ToolCallItem } from "../lib/events.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
-import type { PermissionOption, PermissionRequestPayload } from "../types.ts";
+import type { CheckpointRecord, PermissionOption, PermissionRequestPayload } from "../types.ts";
+import { RewindSheet } from "./RewindSheet.tsx";
 import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
 
 function optionStyle(kind: string): string {
@@ -48,6 +50,7 @@ function formatPermissionInput(toolCall: PermissionRequestPayload["toolCall"]): 
 
 export function ChatTab() {
   const events = useIdeStore((s) => s.events);
+  const projects = useIdeStore((s) => s.projects);
   const sessions = useIdeStore((s) => s.sessions);
   const activeSessionId = useIdeStore((s) => s.activeSessionId);
   const sessionStatus = useIdeStore((s) => s.sessionStatus);
@@ -63,10 +66,15 @@ export function ChatTab() {
   const sendPermissionResponse = useIdeStore((s) => s.sendPermissionResponse);
   const cancelTurn = useIdeStore((s) => s.cancelTurn);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
+  const openFile = useIdeStore((s) => s.openFile);
+  const rewindSession = useIdeStore((s) => s.rewindSession);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
+  const [rewindTarget, setRewindTarget] = useState<CheckpointRecord | null>(null);
 
   const view = useMemo(() => deriveSessionView(events), [events]);
   const isRunning = sessionStatus === "running" || sessionStatus === "awaiting_approval";
@@ -185,7 +193,12 @@ export function ChatTab() {
               case "assistant":
                 return (
                   <div key={item.id} className="w-full pr-2">
-                    <SimpleMarkdown text={item.text} />
+                    <SimpleMarkdown
+                      text={item.text}
+                      projectName={activeProject?.name ?? null}
+                      projectPath={activeProject?.path ?? null}
+                      onOpenFile={(relPath) => void openFile(relPath, true)}
+                    />
                   </div>
                 );
 
@@ -212,15 +225,48 @@ export function ChatTab() {
                     className="flex items-center gap-2 text-[11px] text-ink-dim pt-1"
                   >
                     <span className="h-px flex-1 bg-line" />
-                    <span>
+                    <span className="whitespace-nowrap">
                       Done
                       {typeof item.durationMs === "number"
                         ? ` · ${(item.durationMs / 1000).toFixed(1)}s`
                         : ""}
                     </span>
+                    {item.checkpoint && !isRunning && (
+                      <button
+                        type="button"
+                        data-testid="rewind-turn-btn"
+                        data-checkpoint-id={item.checkpoint.checkpointId}
+                        onClick={() => setRewindTarget(item.checkpoint!)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-elevated border border-line hover:border-warn/50 text-[10.5px] font-medium text-ink-muted hover:text-warn transition-colors whitespace-nowrap shrink-0"
+                        title="Rewind workspace to before this turn"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Rewind
+                      </button>
+                    )}
                     <span className="h-px flex-1 bg-line" />
                   </div>
                 );
+
+              case "rewound": {
+                const count =
+                  item.payload.modifiedFiles.length +
+                  item.payload.restoredFiles.length +
+                  item.payload.deletedFiles.length;
+                return (
+                  <div
+                    key={item.id}
+                    data-testid="session-rewound-chip"
+                    className="flex items-center gap-2 text-[11.5px] text-warn px-2.5 py-1.5 rounded-lg bg-warn/10 border border-warn/30"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      Rewound {count} file{count === 1 ? "" : "s"} to checkpoint{" "}
+                      <code className="font-mono">{item.payload.commitHash.slice(0, 7)}</code>
+                    </span>
+                  </div>
+                );
+              }
 
               case "error":
                 return (
@@ -318,6 +364,14 @@ export function ChatTab() {
           )}
         </div>
       </div>
+      {rewindTarget && activeSessionId && (
+        <RewindSheet
+          sessionId={activeSessionId}
+          checkpoint={rewindTarget}
+          onClose={() => setRewindTarget(null)}
+          onConfirm={rewindSession}
+        />
+      )}
     </div>
   );
 }
@@ -387,16 +441,16 @@ function ToolCallCard({ tool }: { tool: ToolCallItem }) {
       </button>
 
       {open && (
-        <div className="px-3 pb-2.5 pt-1 border-t border-line space-y-2 text-[11.5px] font-mono">
+        <div className="px-3 pb-2.5 pt-1 border-t border-line space-y-2 text-[11.5px] font-mono min-w-0 overflow-hidden">
           {tool.rawInput !== undefined && (
-            <pre className="p-2 rounded-lg bg-canvas text-ink-muted overflow-x-auto m-0 max-h-40">
+            <pre className="w-full max-w-full p-2 rounded-lg bg-canvas text-ink-muted overflow-x-auto whitespace-pre-wrap break-words m-0 max-h-40">
               {typeof tool.rawInput === "string"
                 ? tool.rawInput
                 : JSON.stringify(tool.rawInput, null, 2)}
             </pre>
           )}
           {outputText && (
-            <pre className="p-2 rounded-lg bg-canvas text-ink overflow-x-auto m-0 max-h-48 whitespace-pre-wrap break-words">
+            <pre className="w-full max-w-full p-2 rounded-lg bg-canvas text-ink overflow-x-auto whitespace-pre-wrap break-words m-0 max-h-48">
               {outputText}
             </pre>
           )}

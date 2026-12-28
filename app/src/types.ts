@@ -1,6 +1,6 @@
 export type TabId = "chat" | "code" | "diffs";
 export type DiffSubTab = "diffs" | "preview";
-export type WsConnState = "connected" | "reconnecting" | "offline";
+export type WsConnState = "connected" | "ready" | "reconnecting" | "offline";
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
 
 export interface ProjectRecord {
@@ -198,4 +198,80 @@ export interface FileDiffItem {
   title?: string;
   timestamp: number;
   eventId: number;
+}
+
+export interface CheckpointRecord {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  projectId: string;
+  commitHash: string;
+  promptPreview: string;
+  createdAt: number;
+}
+
+export interface CheckpointPreviewFile {
+  path: string;
+  action: "modify" | "restore" | "delete";
+}
+
+export interface CheckpointPreviewResponse {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  commitHash: string;
+  promptPreview: string;
+  createdAt: number;
+  files: CheckpointPreviewFile[];
+  summary: {
+    modify: number;
+    restore: number;
+    delete: number;
+  };
+}
+
+export interface SessionRewoundPayload {
+  checkpointId: string;
+  sessionId: string;
+  project: string;
+  commitHash: string;
+  promptPreview: string;
+  modifiedFiles: string[];
+  restoredFiles: string[];
+  deletedFiles: string[];
+  rewoundAt: number;
+}
+
+export interface GitFileStatus {
+  path: string;
+  status: string;
+  oldPath?: string;
+  sensitive?: boolean;
+}
+
+export interface GitStatusResponse {
+  project: string;
+  projectId: string;
+  initialized: boolean;
+  branch: string | null;
+  detached: boolean;
+  branches: string[];
+  staged: GitFileStatus[];
+  unstaged: GitFileStatus[];
+  untracked: GitFileStatus[];
+  ahead: number;
+  behind: number;
+  hasRemote: boolean;
+  dirtyCount: number;
+}
+
+export interface GitDiffResponse {
+  project: string;
+  projectId: string;
+  path: string | null;
+  staged: boolean;
+  unifiedDiff: string;
+  oldText: string;
+  newText: string;
+  truncated: boolean;
 }

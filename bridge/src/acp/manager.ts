@@ -3,11 +3,13 @@ import { readFileSync } from "node:fs";
 import { redactSensitive, type BridgeConfig } from "../config.ts";
 import type { EventStore } from "../db/store.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
+import type { ShadowCheckpointManager } from "../git/checkpoints.ts";
 import type {
   BridgeEvent,
   PermissionRequestPayload,
   PermissionResolvedPayload,
   SessionRecord,
+  SessionRewoundPayload,
   SessionStatus,
 } from "../types.ts";
 import type { WsHub } from "../ws/hub.ts";
@@ -157,7 +159,8 @@ export class AcpSessionManager {
   constructor(
     private readonly config: BridgeConfig,
     private readonly store: EventStore,
-    private readonly hub: WsHub
+    private readonly hub: WsHub,
+    private readonly checkpoints?: ShadowCheckpointManager
   ) {}
 
   /**
@@ -185,6 +188,15 @@ export class AcpSessionManager {
 
   getSessionStatus(sessionId: string): SessionStatus {
     return this.managed.get(sessionId)?.status ?? this.store.getSessionById(sessionId)?.status ?? "idle";
+  }
+
+  isTurnRunning(sessionId: string): boolean {
+    const active = this.managed.get(sessionId);
+    return Boolean(active && active.activeTurn);
+  }
+
+  emitRewound(sessionId: string, payload: SessionRewoundPayload): void {
+    this.persistAndBroadcast(sessionId, "session_rewound", payload);
   }
 
   getPendingPermissionIds(sessionId: string): string[] {
@@ -537,6 +549,35 @@ export class AcpSessionManager {
     managed.activeTurn = true;
     managed.promptCount += 1;
     const startedAt = Date.now();
+
+    // Create an isolated Shadow-Git pre-turn checkpoint BEFORE dispatching the prompt
+    if (this.checkpoints) {
+      const project = this.store.getProjectById(managed.projectId);
+      if (project) {
+        try {
+          const cp = await this.checkpoints.createCheckpoint({
+            sessionId,
+            projectId: project.id,
+            projectName: project.name,
+            projectPath: managed.projectPath,
+            promptPreview: text,
+          });
+          this.persistAndBroadcast(sessionId, "checkpoint_created", {
+            checkpointId: cp.checkpointId,
+            sessionId: cp.sessionId,
+            project: cp.project,
+            commitHash: cp.commitHash,
+            promptPreview: cp.promptPreview,
+            createdAt: cp.createdAt,
+          });
+        } catch (err) {
+          managed.activeTurn = false;
+          managed.promptCount -= 1;
+          const message = redactSensitive(err instanceof Error ? err.message : String(err));
+          throw new BridgeSessionError("CHECKPOINT_FAILED", `Failed to create pre-turn checkpoint: ${message}`, 500);
+        }
+      }
+    }
 
     this.persistAndBroadcast(sessionId, "user_prompt", { text });
     this.setSessionStatus(sessionId, "running");

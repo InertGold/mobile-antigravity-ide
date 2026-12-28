@@ -1,14 +1,26 @@
 import { create } from "zustand";
 import {
   buildWsUrl,
+  createFileEntry,
   createOrResumeSession,
   createProject,
+  deleteFileEntry,
   fetchFile,
   fetchFiles,
+  fetchGitStatus,
+  fetchHealth,
   fetchProjects,
   fetchSessionEvents,
   fetchSessions,
   fetchUsage,
+  gitBranch,
+  gitCommit,
+  gitPull,
+  gitPush,
+  gitStage,
+  initGitRepo,
+  renameFileEntry,
+  rewindToCheckpoint,
   saveFile,
 } from "../lib/api.ts";
 import {
@@ -17,6 +29,8 @@ import {
   getLastEventId,
   getStoredActiveProjectId,
   getStoredActiveSessionId,
+  removeCachedFile,
+  removeCachedFilesByPrefix,
   setCachedFile,
   setCachedTree,
   setLastEventId,
@@ -28,6 +42,7 @@ import type {
   CodeContextChip,
   DiffSubTab,
   FileEntry,
+  GitStatusResponse,
   ProjectRecord,
   SessionRecord,
   SessionStatus,
@@ -47,6 +62,7 @@ interface IdeState {
   // Projects & Usage
   projects: ProjectRecord[];
   activeProjectId: string | null;
+  bridgeReachable: boolean;
   usage: UsageResponse | null;
   usageLoading: boolean;
   usageError: string | null;
@@ -55,6 +71,12 @@ interface IdeState {
   toast: { kind: "info" | "ok" | "err"; message: string } | null;
   showToast: (kind: "info" | "ok" | "err", message: string) => void;
   clearToast: () => void;
+
+  // Git
+  gitStatus: GitStatusResponse | null;
+  gitLoading: boolean;
+  gitSheetOpen: boolean;
+  setGitSheetOpen: (open: boolean) => void;
 
   // Sessions & Events & WebSocket
   sessions: SessionRecord[];
@@ -98,6 +120,17 @@ interface IdeState {
   openFile: (path: string, switchToCode?: boolean) => Promise<void>;
   saveActiveFile: () => Promise<void>;
   createNewFile: (path: string) => Promise<void>;
+  createEntry: (path: string, kind: "file" | "dir") => Promise<boolean>;
+  renameEntry: (from: string, to: string) => Promise<boolean>;
+  deleteEntry: (path: string) => Promise<boolean>;
+  refreshGitStatus: (projectNameOverride?: string) => Promise<void>;
+  initializeGit: () => Promise<void>;
+  stageGit: (input: { paths?: string[]; all?: boolean; action: "stage" | "unstage" }) => Promise<void>;
+  commitGit: (message: string) => Promise<boolean>;
+  switchOrCreateGitBranch: (name: string, create: boolean) => Promise<boolean>;
+  pushGit: () => Promise<{ ok: boolean; error?: string; output?: string }>;
+  pullGit: () => Promise<{ ok: boolean; error?: string; output?: string }>;
+  rewindSession: (checkpointId: string) => Promise<void>;
   startNewSession: (projectId?: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
   sendPrompt: () => Promise<void>;
@@ -238,12 +271,38 @@ function connectWsForSession(
           };
         });
 
-        // When a tool call finishes modifying files, quietly refresh file tree
+        // When a tool call finishes modifying files, quietly refresh file tree & git status
         if (frame.type === "tool_call_update") {
           const payload = frame.payload as { update?: { status?: string; kind?: string } } | null;
           const upd = payload?.update;
           if (upd?.status === "completed" && (upd.kind === "edit" || upd.kind === "write")) {
             void get().refreshFiles();
+            void get().refreshGitStatus();
+          }
+        }
+        if (frame.type === "session_rewound") {
+          void get().refreshFiles();
+          void get().refreshGitStatus();
+          const activePath = get().activeFilePath;
+          if (activePath) {
+            const p = frame.payload as {
+              modifiedFiles?: string[];
+              restoredFiles?: string[];
+              deletedFiles?: string[];
+            } | null;
+            if (p?.deletedFiles?.includes(activePath)) {
+              set({
+                activeFilePath: null,
+                editorContent: "",
+                savedContent: "",
+                fileDirty: false,
+              });
+            } else if (
+              p?.modifiedFiles?.includes(activePath) ||
+              p?.restoredFiles?.includes(activePath)
+            ) {
+              void get().openFile(activePath, false);
+            }
           }
         }
       } else if (frame.kind === "replay_complete") {
@@ -292,6 +351,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   projects: [],
   activeProjectId: null,
+  bridgeReachable: false,
   usage: null,
   usageLoading: false,
   usageError: null,
@@ -307,6 +367,16 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     }, 3600);
   },
   clearToast: () => set({ toast: null }),
+
+  gitStatus: null,
+  gitLoading: false,
+  gitSheetOpen: false,
+  setGitSheetOpen: (gitSheetOpen) => {
+    set({ gitSheetOpen });
+    if (gitSheetOpen) {
+      void get().refreshGitStatus();
+    }
+  },
 
   sessions: [],
   activeSessionId: null,
@@ -347,10 +417,22 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   externalEditorRevision: 0,
 
   bootstrap: async () => {
-    void get().refreshUsage();
+    let healthy = false;
+    try {
+      const health = await fetchHealth();
+      healthy = Boolean(health.ok);
+    } catch {
+      healthy = false;
+    }
+    set({ bridgeReachable: healthy, wsState: healthy ? "ready" : "offline" });
+
+    if (healthy) {
+      void get().refreshUsage();
+    }
+
     try {
       const projects = await fetchProjects();
-      set({ projects });
+      set({ projects, bridgeReachable: true });
 
       const storedProjectId = await getStoredActiveProjectId();
       const targetProject =
@@ -359,11 +441,11 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       if (targetProject) {
         await get().selectProject(targetProject.id);
       } else {
-        set({ wsState: "offline" });
+        set({ wsState: healthy ? "ready" : "offline" });
       }
     } catch (err) {
       get().showToast("err", err instanceof Error ? err.message : "Failed to connect to bridge");
-      set({ wsState: "offline" });
+      set({ bridgeReachable: false, wsState: "offline" });
     }
   },
 
@@ -397,11 +479,12 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       eventIdSet: {},
       lastEventId: 0,
       sessionStatus: "idle",
-      wsState: "offline",
+      wsState: get().bridgeReachable ? "ready" : "offline",
       activeFilePath: null,
       editorContent: "",
       savedContent: "",
       fileDirty: false,
+      gitStatus: null,
     });
 
     // Hydrate cached file tree immediately for snappy mobile load
@@ -410,7 +493,11 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       set({ files: cachedTree });
     }
 
-    await get().refreshFiles(projectId);
+    const activeProj = get().projects.find((p) => p.id === projectId);
+    await Promise.all([
+      get().refreshFiles(projectId),
+      activeProj ? get().refreshGitStatus(activeProj.name) : Promise.resolve(),
+    ]);
 
     try {
       const sessions = await fetchSessions(projectId);
@@ -510,6 +597,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       });
       get().showToast("ok", `Saved ${res.path}`);
       void get().refreshFiles(activeProjectId);
+      void get().refreshGitStatus();
     } catch (err) {
       set({ fileSaving: false });
       get().showToast("err", err instanceof Error ? err.message : "Save failed");
@@ -517,17 +605,233 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   },
 
   createNewFile: async (rawPath) => {
+    await get().createEntry(rawPath, "file");
+  },
+
+  createEntry: async (rawPath, kind) => {
     const projectId = get().activeProjectId;
     const cleaned = rawPath.trim().replace(/^\/+/, "");
-    if (!projectId || !cleaned) return;
+    if (!projectId || !cleaned) return false;
     try {
-      await saveFile(projectId, cleaned, "");
+      const res = await createFileEntry(projectId, cleaned, kind, "");
       await get().refreshFiles(projectId);
-      await get().openFile(cleaned, true);
-      get().showToast("ok", `Created ${cleaned}`);
+      void get().refreshGitStatus();
+      if (kind === "file") {
+        await get().openFile(res.path, true);
+      }
+      get().showToast("ok", `Created ${kind === "dir" ? "folder" : "file"} ${res.path}`);
+      return true;
     } catch (err) {
-      get().showToast("err", err instanceof Error ? err.message : "Failed to create file");
+      get().showToast("err", err instanceof Error ? err.message : `Failed to create ${kind}`);
+      return false;
     }
+  },
+
+  renameEntry: async (from, to) => {
+    const projectId = get().activeProjectId;
+    const cleanedTo = to.trim().replace(/^\/+/, "");
+    if (!projectId || !from || !cleanedTo) return false;
+    try {
+      const res = await renameFileEntry(projectId, from, cleanedTo);
+      void removeCachedFilesByPrefix(projectId, from);
+
+      const activePath = get().activeFilePath;
+      if (activePath === from) {
+        set({ activeFilePath: res.to });
+      } else if (activePath && activePath.startsWith(`${from}/`)) {
+        set({ activeFilePath: `${res.to}${activePath.slice(from.length)}` });
+      }
+
+      await get().refreshFiles(projectId);
+      void get().refreshGitStatus();
+      get().showToast("ok", `Renamed to ${res.to}`);
+      return true;
+    } catch (err) {
+      get().showToast("err", err instanceof Error ? err.message : "Failed to rename");
+      return false;
+    }
+  },
+
+  deleteEntry: async (path) => {
+    const projectId = get().activeProjectId;
+    if (!projectId || !path) return false;
+    try {
+      await deleteFileEntry(projectId, path);
+      void removeCachedFile(projectId, path);
+      void removeCachedFilesByPrefix(projectId, path);
+
+      const activePath = get().activeFilePath;
+      if (activePath === path || (activePath && activePath.startsWith(`${path}/`))) {
+        set({
+          activeFilePath: null,
+          editorContent: "",
+          savedContent: "",
+          fileDirty: false,
+        });
+      }
+
+      await get().refreshFiles(projectId);
+      void get().refreshGitStatus();
+      get().showToast("ok", `Deleted ${path}`);
+      return true;
+    } catch (err) {
+      get().showToast("err", err instanceof Error ? err.message : "Failed to delete");
+      return false;
+    }
+  },
+
+  refreshGitStatus: async (projectNameOverride) => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    const projectName = projectNameOverride ?? proj?.name;
+    if (!projectName) return;
+    set({ gitLoading: true });
+    try {
+      const status = await fetchGitStatus(projectName);
+      if (projectNameOverride && get().projects.find((p) => p.id === get().activeProjectId)?.name !== projectName) {
+        return;
+      }
+      set({ gitStatus: status, gitLoading: false });
+    } catch {
+      set({ gitLoading: false });
+    }
+  },
+
+  initializeGit: async () => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return;
+    set({ gitLoading: true });
+    try {
+      const res = await initGitRepo(proj.name);
+      set({ gitStatus: res.status, gitLoading: false });
+      void get().refreshFiles(proj.id);
+      get().showToast(
+        "ok",
+        res.createdGitignore
+          ? "Git initialized with default .gitignore"
+          : "Git repository initialized"
+      );
+    } catch (err) {
+      set({ gitLoading: false });
+      get().showToast("err", err instanceof Error ? err.message : "Git init failed");
+    }
+  },
+
+  stageGit: async (input) => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return;
+    set({ gitLoading: true });
+    try {
+      const res = await gitStage(proj.name, input);
+      set({ gitStatus: res.status, gitLoading: false });
+    } catch (err) {
+      set({ gitLoading: false });
+      get().showToast("err", err instanceof Error ? err.message : "Stage update failed");
+    }
+  },
+
+  commitGit: async (message) => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return false;
+    set({ gitLoading: true });
+    try {
+      const res = await gitCommit(proj.name, message);
+      set({ gitStatus: res.status, gitLoading: false });
+      get().showToast("ok", `Committed ${res.commitHash.slice(0, 7)}`);
+      return true;
+    } catch (err) {
+      set({ gitLoading: false });
+      get().showToast("err", err instanceof Error ? err.message : "Commit failed");
+      return false;
+    }
+  },
+
+  switchOrCreateGitBranch: async (name, create) => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return false;
+    set({ gitLoading: true });
+    try {
+      const res = await gitBranch(proj.name, name, create);
+      set({ gitStatus: res.status, gitLoading: false });
+      await get().refreshFiles(proj.id);
+      const activePath = get().activeFilePath;
+      if (activePath) void get().openFile(activePath, false);
+      get().showToast("ok", `${create ? "Created" : "Switched to"} branch ${res.branch}`);
+      return true;
+    } catch (err) {
+      set({ gitLoading: false });
+      get().showToast("err", err instanceof Error ? err.message : "Branch switch failed");
+      return false;
+    }
+  },
+
+  pushGit: async () => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return { ok: false, error: "No project selected." };
+    set({ gitLoading: true });
+    try {
+      const res = await gitPush(proj.name);
+      set({ gitStatus: res.status, gitLoading: false });
+      get().showToast("ok", "Pushed to remote");
+      return { ok: true, output: res.output };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Push failed";
+      set({ gitLoading: false });
+      return { ok: false, error: message };
+    }
+  },
+
+  pullGit: async () => {
+    const proj = get().projects.find((p) => p.id === get().activeProjectId);
+    if (!proj) return { ok: false, error: "No project selected." };
+    set({ gitLoading: true });
+    try {
+      const res = await gitPull(proj.name);
+      set({ gitStatus: res.status, gitLoading: false });
+      void get().refreshFiles(proj.id);
+      get().showToast("ok", "Pulled from remote");
+      return { ok: true, output: res.output };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Pull failed";
+      set({ gitLoading: false });
+      return { ok: false, error: message };
+    }
+  },
+
+  rewindSession: async (checkpointId) => {
+    const sessionId = get().activeSessionId;
+    const projectId = get().activeProjectId;
+    if (!sessionId || !projectId) {
+      throw new Error("No active session.");
+    }
+    const res = await rewindToCheckpoint(sessionId, checkpointId);
+    const { modifiedFiles, restoredFiles, deletedFiles } = res.rewound;
+
+    for (const p of [...modifiedFiles, ...restoredFiles, ...deletedFiles]) {
+      void removeCachedFile(projectId, p);
+    }
+
+    await get().refreshFiles(projectId);
+    void get().refreshGitStatus();
+
+    const activePath = get().activeFilePath;
+    if (activePath) {
+      if (deletedFiles.includes(activePath)) {
+        set({
+          activeFilePath: null,
+          editorContent: "",
+          savedContent: "",
+          fileDirty: false,
+        });
+      } else if (modifiedFiles.includes(activePath) || restoredFiles.includes(activePath)) {
+        await get().openFile(activePath, false);
+      }
+    }
+
+    const total = modifiedFiles.length + restoredFiles.length + deletedFiles.length;
+    get().showToast(
+      "ok",
+      total > 0 ? `Rewound ${total} file${total === 1 ? "" : "s"}` : "Workspace already matches checkpoint"
+    );
   },
 
   startNewSession: async (projectIdOverride) => {
@@ -681,6 +985,6 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   disconnectWs: () => {
     closeActiveWs();
-    set({ wsState: "offline" });
+    set({ wsState: get().bridgeReachable ? "ready" : "offline" });
   },
 }));

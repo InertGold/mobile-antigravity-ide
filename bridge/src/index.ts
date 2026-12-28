@@ -4,11 +4,14 @@ import { AcpSessionManager } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
 import { loadConfig } from "./config.ts";
 import { EventStore } from "./db/store.ts";
+import { ShadowCheckpointManager } from "./git/checkpoints.ts";
+import { JailedGitService } from "./git/service.ts";
 import { createBridgeApp } from "./server.ts";
 import { WsHub } from "./ws/hub.ts";
 
 const config = loadConfig();
 mkdirSync(config.projectsRoot, { recursive: true });
+mkdirSync(config.checkpointsDir, { recursive: true });
 
 const store = new EventStore(config.dbPath);
 const hub = new WsHub(store);
@@ -17,9 +20,11 @@ const cli = new AgyCliService({
   authCacheTtlMs: config.authCacheTtlMs,
   usageCacheTtlMs: config.usageCacheTtlMs,
 });
-const sessions = new AcpSessionManager(config, store, hub);
+const checkpoints = new ShadowCheckpointManager(config.projectsRoot, config.checkpointsDir, store);
+const git = new JailedGitService(config.projectsRoot, config.maxFileBytes);
+const sessions = new AcpSessionManager(config, store, hub, checkpoints);
 
-const app = createBridgeApp({ config, store, hub, sessions, cli });
+const app = createBridgeApp({ config, store, hub, sessions, cli, checkpoints, git });
 
 const server = Bun.serve({
   hostname: config.host,

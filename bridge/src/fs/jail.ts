@@ -138,6 +138,80 @@ export async function resolveInProjectJail(
   return { absPath: candidate, relPath, projectRealRoot };
 }
 
+export function isProtectedGitPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return normalized === ".git" || normalized.startsWith(".git/") || normalized.split("/").includes(".git");
+}
+
+export function assertNotProtectedPath(relPath: string, actionLabel = "modify"): void {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized === ".") {
+    throw new PathJailError(`Cannot ${actionLabel} project root.`, 403);
+  }
+  if (isProtectedGitPath(normalized)) {
+    throw new PathJailError(`Cannot ${actionLabel} protected .git path.`, 403);
+  }
+}
+
+/**
+ * Resolves a relative path inside projectRoot WITHOUT following the leaf symlink itself.
+ * Every existing parent directory component is verified via realpath to remain inside projectRoot.
+ * Ideal for rename and delete operations so symlinks are never dereferenced outside the jail.
+ */
+export async function resolveNoFollowInProjectJail(
+  projectRoot: string,
+  rawRelativePath: string,
+  options: { allowEmpty?: boolean; mustExist?: boolean } = {}
+): Promise<{ absPath: string; relPath: string; projectRealRoot: string; isSymlink: boolean }> {
+  const allowEmpty = options.allowEmpty ?? false;
+  const mustExist = options.mustExist ?? true;
+
+  const cleaned = validateRawRelativePath(rawRelativePath, allowEmpty);
+  const projectRealRoot = await realpath(projectRoot);
+  const candidate = resolve(projectRealRoot, cleaned || ".");
+
+  if (!isInsideRoot(projectRealRoot, candidate)) {
+    throw new PathJailError("Resolved path escapes project root.", 403);
+  }
+
+  let isSymlink = false;
+  if (candidate !== projectRealRoot) {
+    // Walk ancestors up to projectRealRoot ensuring no parent dir is an escaping symlink
+    let ancestor = dirname(candidate);
+    while (true) {
+      try {
+        const ancestorReal = await realpath(ancestor);
+        if (!isInsideRoot(projectRealRoot, ancestorReal)) {
+          throw new PathJailError("Parent directory escapes project root.", 403);
+        }
+        break;
+      } catch (err) {
+        if (err instanceof PathJailError) throw err;
+        const parent = dirname(ancestor);
+        if (parent === ancestor) {
+          throw new PathJailError("Unable to verify parent directory.", 403);
+        }
+        ancestor = parent;
+      }
+    }
+
+    try {
+      const stat = await lstat(candidate);
+      isSymlink = stat.isSymbolicLink();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        if (mustExist) throw err;
+      } else {
+        throw new PathJailError("Unable to inspect target path.", 403);
+      }
+    }
+  }
+
+  const relPath = relative(projectRealRoot, candidate).split(sep).join("/");
+  return { absPath: candidate, relPath, projectRealRoot, isSymlink };
+}
+
 /**
  * Ensures a project directory itself is directly inside PROJECTS_ROOT and not an escaping symlink.
  */
