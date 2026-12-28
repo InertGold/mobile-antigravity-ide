@@ -1,0 +1,308 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type {
+  BridgeEvent,
+  ProjectRecord,
+  SessionRecord,
+  SessionStatus,
+  StoredEventRow,
+  StoredEventType,
+} from "../types.ts";
+
+export class EventStore {
+  readonly db: Database;
+
+  private readonly stmtInsertProject;
+  private readonly stmtTouchProject;
+  private readonly stmtGetProjectById;
+  private readonly stmtGetProjectByPath;
+  private readonly stmtListProjects;
+
+  private readonly stmtInsertSession;
+  private readonly stmtGetSessionById;
+  private readonly stmtGetSessionByAcpId;
+  private readonly stmtListSessions;
+  private readonly stmtListSessionsByProject;
+  private readonly stmtUpdateSessionStatus;
+  private readonly stmtUpdateSessionAcpId;
+  private readonly stmtUpdateSessionTitle;
+  private readonly stmtCountSessions;
+
+  private readonly stmtInsertEvent;
+  private readonly stmtGetEventsAfter;
+  private readonly stmtGetEventsAfterLimit;
+  private readonly stmtGetLatestEventId;
+
+  constructor(dbPath: string) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new Database(dbPath, { create: true });
+
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        last_opened_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        acp_session_id TEXT,
+        title TEXT,
+        status TEXT NOT NULL DEFAULT 'idle',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, event_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
+    `);
+
+    this.stmtInsertProject = this.db.query<ProjectRecord, [string, string, string, number, number]>(
+      `INSERT INTO projects (id, name, path, created_at, last_opened_at)
+       VALUES (?1, ?2, ?3, ?4, ?5)
+       RETURNING id, name, path, created_at, last_opened_at`
+    );
+
+    this.stmtTouchProject = this.db.query<null, [number, string]>(
+      `UPDATE projects SET last_opened_at = ?1 WHERE id = ?2`
+    );
+
+    this.stmtGetProjectById = this.db.query<ProjectRecord, [string]>(
+      `SELECT id, name, path, created_at, last_opened_at FROM projects WHERE id = ?1`
+    );
+
+    this.stmtGetProjectByPath = this.db.query<ProjectRecord, [string]>(
+      `SELECT id, name, path, created_at, last_opened_at FROM projects WHERE path = ?1`
+    );
+
+    this.stmtListProjects = this.db.query<ProjectRecord, []>(
+      `SELECT id, name, path, created_at, last_opened_at
+       FROM projects
+       ORDER BY last_opened_at DESC, name ASC`
+    );
+
+    this.stmtInsertSession = this.db.query<
+      SessionRecord,
+      [string, string, string | null, string | null, SessionStatus, number, number]
+    >(
+      `INSERT INTO sessions (id, project_id, acp_session_id, title, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       RETURNING id, project_id, acp_session_id, title, status, created_at, updated_at`
+    );
+
+    this.stmtGetSessionById = this.db.query<SessionRecord, [string]>(
+      `SELECT id, project_id, acp_session_id, title, status, created_at, updated_at
+       FROM sessions WHERE id = ?1`
+    );
+
+    this.stmtGetSessionByAcpId = this.db.query<SessionRecord, [string]>(
+      `SELECT id, project_id, acp_session_id, title, status, created_at, updated_at
+       FROM sessions WHERE acp_session_id = ?1 ORDER BY updated_at DESC LIMIT 1`
+    );
+
+    this.stmtListSessions = this.db.query<SessionRecord, []>(
+      `SELECT id, project_id, acp_session_id, title, status, created_at, updated_at
+       FROM sessions ORDER BY updated_at DESC`
+    );
+
+    this.stmtListSessionsByProject = this.db.query<SessionRecord, [string]>(
+      `SELECT id, project_id, acp_session_id, title, status, created_at, updated_at
+       FROM sessions WHERE project_id = ?1 ORDER BY updated_at DESC`
+    );
+
+    this.stmtUpdateSessionStatus = this.db.query<null, [SessionStatus, number, string]>(
+      `UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3`
+    );
+
+    this.stmtUpdateSessionAcpId = this.db.query<null, [string, number, string]>(
+      `UPDATE sessions SET acp_session_id = ?1, updated_at = ?2 WHERE id = ?3`
+    );
+
+    this.stmtUpdateSessionTitle = this.db.query<null, [string, number, string]>(
+      `UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3`
+    );
+
+    this.stmtCountSessions = this.db.query<{ count: number }, []>(
+      `SELECT COUNT(*) AS count FROM sessions`
+    );
+
+    this.stmtInsertEvent = this.db.query<
+      StoredEventRow,
+      [string, string, string, number]
+    >(
+      `INSERT INTO events (session_id, type, payload_json, created_at)
+       VALUES (?1, ?2, ?3, ?4)
+       RETURNING event_id, session_id, type, payload_json, created_at`
+    );
+
+    this.stmtGetEventsAfter = this.db.query<StoredEventRow, [string, number]>(
+      `SELECT event_id, session_id, type, payload_json, created_at
+       FROM events
+       WHERE session_id = ?1 AND event_id > ?2
+       ORDER BY event_id ASC`
+    );
+
+    this.stmtGetEventsAfterLimit = this.db.query<StoredEventRow, [string, number, number]>(
+      `SELECT event_id, session_id, type, payload_json, created_at
+       FROM events
+       WHERE session_id = ?1 AND event_id > ?2
+       ORDER BY event_id ASC
+       LIMIT ?3`
+    );
+
+    this.stmtGetLatestEventId = this.db.query<{ latest: number | null }, [string]>(
+      `SELECT MAX(event_id) AS latest FROM events WHERE session_id = ?1`
+    );
+  }
+
+  upsertProject(name: string, absPath: string): ProjectRecord {
+    const existing = this.stmtGetProjectByPath.get(absPath);
+    if (existing) return existing;
+    const now = Date.now();
+    const id = crypto.randomUUID();
+    const inserted = this.stmtInsertProject.get(id, name, absPath, now, now);
+    if (!inserted) {
+      throw new Error(`Failed to insert project ${name}`);
+    }
+    return inserted;
+  }
+
+  getProjectById(id: string): ProjectRecord | null {
+    return this.stmtGetProjectById.get(id) ?? null;
+  }
+
+  getProjectByPath(absPath: string): ProjectRecord | null {
+    return this.stmtGetProjectByPath.get(absPath) ?? null;
+  }
+
+  listProjects(): ProjectRecord[] {
+    return this.stmtListProjects.all();
+  }
+
+  touchProject(id: string): void {
+    this.stmtTouchProject.run(Date.now(), id);
+  }
+
+  createSession(projectId: string, acpSessionId: string | null = null): SessionRecord {
+    const now = Date.now();
+    const id = crypto.randomUUID();
+    const inserted = this.stmtInsertSession.get(id, projectId, acpSessionId, null, "idle", now, now);
+    if (!inserted) {
+      throw new Error("Failed to insert session");
+    }
+    return inserted;
+  }
+
+  getSessionById(id: string): SessionRecord | null {
+    return this.stmtGetSessionById.get(id) ?? null;
+  }
+
+  getSessionByAcpId(acpSessionId: string): SessionRecord | null {
+    return this.stmtGetSessionByAcpId.get(acpSessionId) ?? null;
+  }
+
+  listSessions(projectId?: string): SessionRecord[] {
+    return projectId
+      ? this.stmtListSessionsByProject.all(projectId)
+      : this.stmtListSessions.all();
+  }
+
+  updateSessionStatus(sessionId: string, status: SessionStatus): void {
+    this.stmtUpdateSessionStatus.run(status, Date.now(), sessionId);
+  }
+
+  updateSessionAcpId(sessionId: string, acpSessionId: string): void {
+    this.stmtUpdateSessionAcpId.run(acpSessionId, Date.now(), sessionId);
+  }
+
+  updateSessionTitle(sessionId: string, title: string): void {
+    this.stmtUpdateSessionTitle.run(title, Date.now(), sessionId);
+  }
+
+  countSessions(): number {
+    return this.stmtCountSessions.get()?.count ?? 0;
+  }
+
+  /**
+   * Synchronously persists an event and returns the assigned sequence-numbered event.
+   * Synchronous execution guarantees strict arrival ordering under ACP notifications.
+   */
+  appendEvent<TPayload>(sessionId: string, type: StoredEventType, payload: TPayload): BridgeEvent<TPayload> {
+    const createdAt = Date.now();
+    const payloadJson = JSON.stringify(payload);
+    const row = this.stmtInsertEvent.get(sessionId, type, payloadJson, createdAt);
+    if (!row) {
+      throw new Error(`Failed to persist event ${type} for session ${sessionId}`);
+    }
+    return {
+      event_id: row.event_id,
+      session_id: row.session_id,
+      type: row.type,
+      payload,
+      created_at: row.created_at,
+    };
+  }
+
+  getEventsAfter(sessionId: string, afterEventId: number): BridgeEvent[] {
+    return this.stmtGetEventsAfter.all(sessionId, afterEventId).map(parseEventRow);
+  }
+
+  getEventsAfterPage(
+    sessionId: string,
+    afterEventId: number,
+    limit: number
+  ): { events: BridgeEvent[]; hasMore: boolean; latestEventId: number } {
+    const rows = this.stmtGetEventsAfterLimit.all(sessionId, afterEventId, limit + 1);
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const latestEventId = this.getLatestEventId(sessionId);
+    return {
+      events: sliced.map(parseEventRow),
+      hasMore,
+      latestEventId,
+    };
+  }
+
+  getLatestEventId(sessionId: string): number {
+    return this.stmtGetLatestEventId.get(sessionId)?.latest ?? 0;
+  }
+
+  close(): void {
+    this.db.close(false);
+  }
+}
+
+function parseEventRow(row: StoredEventRow): BridgeEvent {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(row.payload_json);
+  } catch {
+    payload = { raw: row.payload_json };
+  }
+  return {
+    event_id: row.event_id,
+    session_id: row.session_id,
+    type: row.type,
+    payload,
+    created_at: row.created_at,
+  };
+}

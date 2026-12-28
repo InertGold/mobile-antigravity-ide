@@ -1,0 +1,25 @@
+{
+  "name": "@mobile-agy-ide/bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dev": "bun --watch src/index.ts",
+    "smoke:acp": "bun run scripts/smoke-acp.ts",
+    "test:replay": "bun run scripts/test-ws-replay.ts",
+    "test:permission": "bun run scripts/test-permission.ts",
+    "test:security": "bun run scripts/test-api-security.ts",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "@hono/bun": "^1.0.3",
+    "hono": "^5.0.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,55 @@
+import { websocket } from "@hono/bun";
+import { mkdirSync } from "node:fs";
+import { AcpSessionManager } from "./acp/manager.ts";
+import { AgyCliService } from "./cli/agy-cli.ts";
+import { loadConfig } from "./config.ts";
+import { EventStore } from "./db/store.ts";
+import { createBridgeApp } from "./server.ts";
+import { WsHub } from "./ws/hub.ts";
+
+const config = loadConfig();
+mkdirSync(config.projectsRoot, { recursive: true });
+
+const store = new EventStore(config.dbPath);
+const hub = new WsHub(store);
+const cli = new AgyCliService({
+  agyBin: config.agyBin,
+  authCacheTtlMs: config.authCacheTtlMs,
+  usageCacheTtlMs: config.usageCacheTtlMs,
+});
+const sessions = new AcpSessionManager(config, store, hub);
+
+const app = createBridgeApp({ config, store, hub, sessions, cli });
+
+const server = Bun.serve({
+  hostname: config.host,
+  port: config.port,
+  fetch: app.fetch,
+  websocket,
+});
+
+console.log(
+  JSON.stringify({
+    event: "bridge_started",
+    url: `http://${config.host}:${server.port}`,
+    projectsRoot: config.projectsRoot,
+    dbPath: config.dbPath,
+    bunVersion: Bun.version,
+    pid: process.pid,
+  })
+);
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(JSON.stringify({ event: "bridge_stopping", signal }));
+  hub.closeAll(1001, "Bridge shutting down");
+  await sessions.shutdown();
+  store.close();
+  server.stop(true);
+  process.exit(0);
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));

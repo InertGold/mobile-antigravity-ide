@@ -1,0 +1,14 @@
+node_modules
+.git
+.gemini
+.mobile-agy-ide
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.log
+tmp
+app/dist
+docs

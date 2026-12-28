@@ -1,0 +1,25 @@
+{
+  "name": "mobile-agy-ide",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lightweight open-source mobile IDE for Google Antigravity CLI (agy)",
+  "type": "module",
+  "workspaces": [
+    "bridge",
+    "app"
+  ],
+  "scripts": {
+    "start:bridge": "bun run --cwd bridge start",
+    "dev:bridge": "bun run --cwd bridge dev",
+    "dev:app": "bun run --cwd app dev",
+    "build:app": "bun run --cwd app build",
+    "smoke:acp": "bun run --cwd bridge smoke:acp",
+    "test:replay": "bun run --cwd bridge test:replay",
+    "test:permission": "bun run --cwd bridge test:permission",
+    "test:security": "bun run --cwd bridge test:security",
+    "typecheck": "bun run --cwd bridge typecheck && bun run --cwd app typecheck"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

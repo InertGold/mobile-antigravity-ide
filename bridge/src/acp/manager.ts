@@ -1,0 +1,669 @@
+import * as acp from "@agentclientprotocol/sdk";
+import { readFileSync } from "node:fs";
+import { redactSensitive, type BridgeConfig } from "../config.ts";
+import type { EventStore } from "../db/store.ts";
+import { resolveProjectDir } from "../fs/jail.ts";
+import type {
+  BridgeEvent,
+  PermissionRequestPayload,
+  PermissionResolvedPayload,
+  SessionRecord,
+  SessionStatus,
+} from "../types.ts";
+import type { WsHub } from "../ws/hub.ts";
+
+interface PendingPermissionEntry {
+  requestId: string;
+  acpRequestId: string | number | null;
+  options: acp.PermissionOption[];
+  settled: boolean;
+  timer: Timer;
+  cleanupAbort: () => void;
+  settle: (
+    outcome: acp.RequestPermissionOutcome,
+    selectedKind: string | null,
+    reason: PermissionResolvedPayload["reason"]
+  ) => void;
+}
+
+interface ManagedSession {
+  sessionId: string;
+  projectId: string;
+  projectPath: string;
+  proc: ReturnType<typeof Bun.spawn>;
+  ctx: acp.ClientContext;
+  acpSessionId: string;
+  stderrLines: string[];
+  activeTurn: boolean;
+  status: SessionStatus;
+  promptCount: number;
+  consecutiveErrors: number;
+  circuitOpenUntilMs: number;
+  pendingPermissions: Map<string, PendingPermissionEntry>;
+  resolveShutdown: () => void;
+  connectionPromise: Promise<void>;
+  closing: boolean;
+}
+
+interface SpawnedStream {
+  proc: ReturnType<typeof Bun.spawn>;
+  stream: acp.Stream;
+  stderrLines: string[];
+}
+
+export class BridgeSessionError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.name = "BridgeSessionError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function getProcessRssBytes(pid: number): number | null {
+  try {
+    const text = readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(text);
+    return match?.[1] ? Number(match[1]) * 1024 : null;
+  } catch {
+    return null;
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: Timer | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms during ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function normalizeAcpRequestId(id: acp.JsonRpcId | undefined): string | number | null {
+  if (typeof id === "string" || typeof id === "number") return id;
+  return null;
+}
+
+function spawnAgyAcp(agyBin: string, cwd: string): SpawnedStream {
+  const proc = Bun.spawn([agyBin, "acp", "--stdio"], {
+    cwd,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  if (!proc.stdin || typeof proc.stdin === "number" || !proc.stdout || typeof proc.stdout === "number") {
+    throw new Error("Failed to open stdin/stdout pipes for agy acp");
+  }
+
+  const stderrLines: string[] = [];
+  if (proc.stderr && typeof proc.stderr !== "number") {
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            stderrLines.push(redactSensitive(trimmed));
+            if (stderrLines.length > 50) stderrLines.shift();
+          }
+        }
+        const tail = buffer.trim();
+        if (tail) {
+          stderrLines.push(redactSensitive(tail));
+          if (stderrLines.length > 50) stderrLines.shift();
+        }
+      } catch {
+        // Ignore stderr pipe teardown errors during process shutdown
+      }
+    })();
+  }
+
+  const stdinSink = proc.stdin;
+  const output = new WritableStream<Uint8Array>({
+    write(chunk) {
+      stdinSink.write(chunk);
+      stdinSink.flush();
+    },
+    close() {
+      stdinSink.end();
+    },
+    abort() {
+      stdinSink.end();
+    },
+  });
+
+  const stream = acp.ndJsonStream(output, proc.stdout);
+  return { proc, stream, stderrLines };
+}
+
+export class AcpSessionManager {
+  private readonly managed = new Map<string, ManagedSession>();
+  private readonly connecting = new Map<string, Promise<ManagedSession>>();
+  private permissionSeq = 0;
+
+  constructor(
+    private readonly config: BridgeConfig,
+    private readonly store: EventStore,
+    private readonly hub: WsHub
+  ) {}
+
+  /**
+   * Synchronously persists to bun:sqlite BEFORE broadcasting to connected WS clients.
+   */
+  private persistAndBroadcast<TPayload>(
+    sessionId: string,
+    type: string,
+    payload: TPayload
+  ): BridgeEvent<TPayload> {
+    const event = this.store.appendEvent(sessionId, type, payload);
+    this.hub.broadcast(event);
+    return event;
+  }
+
+  private setSessionStatus(sessionId: string, status: SessionStatus, reason?: string): void {
+    const active = this.managed.get(sessionId);
+    if (active) active.status = status;
+    this.store.updateSessionStatus(sessionId, status);
+    this.persistAndBroadcast(sessionId, "session_status", {
+      status,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  getSessionStatus(sessionId: string): SessionStatus {
+    return this.managed.get(sessionId)?.status ?? this.store.getSessionById(sessionId)?.status ?? "idle";
+  }
+
+  getPendingPermissionIds(sessionId: string): string[] {
+    const active = this.managed.get(sessionId);
+    if (!active) return [];
+    return Array.from(active.pendingPermissions.keys());
+  }
+
+  getStats(): { activeSessions: number; runningTurns: number; childRssBytes: number } {
+    let runningTurns = 0;
+    let childRssBytes = 0;
+    for (const session of this.managed.values()) {
+      if (session.activeTurn) runningTurns += 1;
+      const rss = getProcessRssBytes(session.proc.pid);
+      if (rss !== null) childRssBytes += rss;
+    }
+    return {
+      activeSessions: this.managed.size,
+      runningTurns,
+      childRssBytes,
+    };
+  }
+
+  async createOrResumeSession(options: {
+    projectId: string;
+    sessionId?: string;
+    resumeAcpSessionId?: string;
+  }): Promise<SessionRecord> {
+    const project = this.store.getProjectById(options.projectId);
+    if (!project) {
+      throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+    }
+    const projectRealPath = await resolveProjectDir(this.config.projectsRoot, project.path);
+    this.store.touchProject(project.id);
+
+    let record: SessionRecord | null = null;
+    if (options.sessionId) {
+      record = this.store.getSessionById(options.sessionId);
+      if (!record || record.project_id !== project.id) {
+        throw new BridgeSessionError("SESSION_NOT_FOUND", "Session not found in this project.", 404);
+      }
+    } else if (options.resumeAcpSessionId) {
+      const existing = this.store.getSessionByAcpId(options.resumeAcpSessionId);
+      if (existing && existing.project_id === project.id) {
+        record = existing;
+      } else {
+        record = this.store.createSession(project.id, options.resumeAcpSessionId);
+      }
+    } else {
+      record = this.store.createSession(project.id, null);
+    }
+
+    await this.ensureConnected(record.id, projectRealPath);
+    return this.store.getSessionById(record.id) ?? record;
+  }
+
+  private async ensureConnected(sessionId: string, verifiedProjectPath?: string): Promise<ManagedSession> {
+    const existing = this.managed.get(sessionId);
+    if (existing && !existing.closing) {
+      return existing;
+    }
+
+    const inFlight = this.connecting.get(sessionId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const connectPromise = this.spawnAndConnect(sessionId, verifiedProjectPath).finally(() => {
+      this.connecting.delete(sessionId);
+    });
+    this.connecting.set(sessionId, connectPromise);
+    return connectPromise;
+  }
+
+  private async spawnAndConnect(sessionId: string, verifiedProjectPath?: string): Promise<ManagedSession> {
+    const record = this.store.getSessionById(sessionId);
+    if (!record) {
+      throw new BridgeSessionError("SESSION_NOT_FOUND", "Session not found.", 404);
+    }
+    const project = this.store.getProjectById(record.project_id);
+    if (!project) {
+      throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+    }
+
+    const projectPath = verifiedProjectPath ?? (await resolveProjectDir(this.config.projectsRoot, project.path));
+    const spawned = spawnAgyAcp(this.config.agyBin, projectPath);
+
+    let managedRef: ManagedSession | null = null;
+
+    const clientApp = acp
+      .client({ name: "mobile-agy-ide-bridge" })
+      .onNotification(acp.methods.client.session.update, ({ params }) => {
+        const updateType = params.update.sessionUpdate;
+        if (updateType === "session_info_update" && typeof params.update.title === "string") {
+          this.store.updateSessionTitle(sessionId, params.update.title);
+        }
+        // Synchronous SQLite insert happens BEFORE broadcast to connected WS clients
+        this.persistAndBroadcast(sessionId, updateType, params);
+      })
+      .onRequest(acp.methods.client.session.requestPermission, ({ requestId, params, signal }) => {
+        const managed = managedRef;
+        if (!managed || managed.closing) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+
+        const acpRequestId = normalizeAcpRequestId(requestId);
+        this.permissionSeq += 1;
+        const uniqueRequestId = `perm_${sessionId.slice(0, 8)}_${this.permissionSeq}`;
+        const expiresAt = new Date(Date.now() + this.config.permissionTimeoutMs).toISOString();
+
+        return new Promise<acp.RequestPermissionResponse>((resolvePromise) => {
+          const entry: PendingPermissionEntry = {
+            requestId: uniqueRequestId,
+            acpRequestId,
+            options: params.options,
+            settled: false,
+            timer: undefined as unknown as Timer,
+            cleanupAbort: () => undefined,
+            settle: (outcome, selectedKind, reason) => {
+              if (entry.settled) return;
+              entry.settled = true;
+              clearTimeout(entry.timer);
+              entry.cleanupAbort();
+              managed.pendingPermissions.delete(uniqueRequestId);
+
+              const resolvedPayload: PermissionResolvedPayload = {
+                requestId: uniqueRequestId,
+                acpRequestId,
+                outcome,
+                selectedKind,
+                reason,
+              };
+              this.persistAndBroadcast(sessionId, "permission_resolved", resolvedPayload);
+
+              if (!managed.closing && managed.pendingPermissions.size === 0 && managed.activeTurn) {
+                this.setSessionStatus(sessionId, "running");
+              }
+
+              resolvePromise({ outcome });
+            },
+          };
+
+          entry.timer = setTimeout(() => {
+            entry.settle({ outcome: "cancelled" }, null, "timeout");
+          }, this.config.permissionTimeoutMs);
+
+          const onAbort = () => {
+            entry.settle({ outcome: "cancelled" }, null, "cancel");
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+
+          managed.pendingPermissions.set(uniqueRequestId, entry);
+          this.setSessionStatus(sessionId, "awaiting_approval");
+
+          const payload: PermissionRequestPayload = {
+            requestId: uniqueRequestId,
+            acpRequestId,
+            sessionId,
+            acpSessionId: params.sessionId,
+            toolCall: params.toolCall,
+            options: params.options.map((opt) => ({
+              optionId: opt.optionId,
+              name: opt.name,
+              kind: opt.kind,
+              _meta: opt._meta ?? null,
+            })),
+            _meta: params._meta ?? null,
+            expiresAt,
+            rawParams: params,
+          };
+          // Persist BEFORE broadcasting so reconnects always see pending approvals
+          this.persistAndBroadcast(sessionId, "session/request_permission", payload);
+        });
+      })
+      .onRequest("*", ({ method }) => {
+        throw acp.RequestError.methodNotFound(method);
+      });
+
+    let resolveReady!: (managed: ManagedSession) => void;
+    let rejectReady!: (err: unknown) => void;
+    const readyPromise = new Promise<ManagedSession>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const connectionPromise = clientApp
+      .connectWith(spawned.stream, async (ctx) => {
+        try {
+          await withTimeout(
+            ctx.request(acp.methods.agent.initialize, {
+              protocolVersion: acp.PROTOCOL_VERSION,
+              clientCapabilities: {},
+              clientInfo: {
+                name: "mobile-agy-ide-bridge",
+                version: "0.1.0",
+              },
+            }),
+            this.config.turnTimeoutMs,
+            "initialize"
+          );
+
+          let acpSessionId: string;
+          if (record.acp_session_id) {
+            const resumed = (await withTimeout(
+              ctx.request(acp.methods.agent.session.resume, {
+                sessionId: record.acp_session_id,
+                cwd: projectPath,
+                mcpServers: [],
+              }),
+              this.config.turnTimeoutMs,
+              "session/resume"
+            )) as acp.ResumeSessionResponse & { sessionId?: string };
+            acpSessionId = typeof resumed.sessionId === "string" ? resumed.sessionId : record.acp_session_id;
+          } else {
+            const created = await withTimeout(
+              ctx.request(acp.methods.agent.session.new, {
+                cwd: projectPath,
+                mcpServers: [],
+              }),
+              this.config.turnTimeoutMs,
+              "session/new"
+            );
+            acpSessionId = created.sessionId;
+            this.store.updateSessionAcpId(sessionId, acpSessionId);
+          }
+
+          const managed: ManagedSession = {
+            sessionId,
+            projectId: project.id,
+            projectPath,
+            proc: spawned.proc,
+            ctx,
+            acpSessionId,
+            stderrLines: spawned.stderrLines,
+            activeTurn: false,
+            status: "idle",
+            promptCount: 0,
+            consecutiveErrors: 0,
+            circuitOpenUntilMs: 0,
+            pendingPermissions: new Map(),
+            resolveShutdown,
+            connectionPromise: Promise.resolve(),
+            closing: false,
+          };
+
+          managedRef = managed;
+          this.managed.set(sessionId, managed);
+          this.store.updateSessionStatus(sessionId, "idle");
+          resolveReady(managed);
+
+          // Hold the connectWith scope open for the lifetime of this session
+          await shutdownPromise;
+        } catch (err) {
+          rejectReady(err);
+          throw err;
+        }
+      })
+      .catch(() => {
+        // Handled via readyPromise rejection or proc exit cleanup
+      })
+      .finally(() => {
+        const managed = managedRef;
+        if (managed) {
+          managed.closing = true;
+          this.cancelAllPendingPermissions(managed, "disconnect");
+          this.managed.delete(sessionId);
+        }
+        try {
+          spawned.proc.kill();
+        } catch {
+          // Process may already be dead
+        }
+      });
+
+    // Guard unexpected early process exit
+    void spawned.proc.exited.then(() => {
+      const managed = managedRef;
+      if (managed && !managed.closing) {
+        managed.closing = true;
+        this.cancelAllPendingPermissions(managed, "disconnect");
+        const wasRunning = managed.activeTurn;
+        managed.activeTurn = false;
+        managed.resolveShutdown();
+        this.managed.delete(sessionId);
+        this.setSessionStatus(sessionId, wasRunning ? "error" : "idle", "process_exited");
+      } else if (!managed) {
+        rejectReady(new BridgeSessionError("ACP_SPAWN_FAILED", "agy acp exited before session became ready.", 502));
+      }
+    });
+
+    try {
+      const managed = await readyPromise;
+      managed.connectionPromise = connectionPromise;
+      return managed;
+    } catch (err) {
+      resolveShutdown();
+      try {
+        spawned.proc.kill();
+      } catch {
+        // ignore
+      }
+      await spawned.proc.exited.catch(() => undefined);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      throw new BridgeSessionError("ACP_CONNECT_FAILED", redactSensitive(rawMessage), 502);
+    }
+  }
+
+  /**
+   * Starts a single prompt turn. Never retries automatically on error or reconnect.
+   */
+  async sendPrompt(sessionId: string, text: string): Promise<void> {
+    const managed = await this.ensureConnected(sessionId);
+
+    if (managed.activeTurn) {
+      throw new BridgeSessionError(
+        "TURN_ALREADY_RUNNING",
+        "A prompt turn is already running on this session. Cancel it or wait for completion.",
+        409
+      );
+    }
+
+    if (managed.promptCount >= this.config.maxPromptsPerSession) {
+      throw new BridgeSessionError(
+        "PROMPT_LIMIT_REACHED",
+        `Safety circuit breaker: session reached maximum limit of ${this.config.maxPromptsPerSession} prompts.`,
+        429
+      );
+    }
+
+    const now = Date.now();
+    if (managed.circuitOpenUntilMs > now) {
+      const remainingSec = Math.ceil((managed.circuitOpenUntilMs - now) / 1000);
+      throw new BridgeSessionError(
+        "CIRCUIT_BREAKER_OPEN",
+        `Safety circuit breaker active after repeated errors. Retry manually in ${remainingSec}s.`,
+        429
+      );
+    }
+
+    managed.activeTurn = true;
+    managed.promptCount += 1;
+    const startedAt = Date.now();
+
+    this.persistAndBroadcast(sessionId, "user_prompt", { text });
+    this.setSessionStatus(sessionId, "running");
+
+    // Fire turn execution asynchronously so WS message handler stays responsive
+    // for permission_response and cancel frames. Zero automatic retries.
+    void (async () => {
+      try {
+        const result = await withTimeout(
+          managed.ctx.request(acp.methods.agent.session.prompt, {
+            sessionId: managed.acpSessionId,
+            prompt: [{ type: "text", text }],
+          }),
+          this.config.turnTimeoutMs,
+          "session/prompt"
+        );
+
+        managed.consecutiveErrors = 0;
+        managed.circuitOpenUntilMs = 0;
+        managed.activeTurn = false;
+
+        const resultWithUsage = result as acp.PromptResponse & { usage?: unknown };
+        this.persistAndBroadcast(sessionId, "turn_complete", {
+          stopReason: result.stopReason,
+          usage: resultWithUsage.usage ?? null,
+          durationMs: Date.now() - startedAt,
+        });
+        this.setSessionStatus(sessionId, "idle");
+      } catch (err) {
+        this.cancelAllPendingPermissions(managed, "cancel");
+        managed.activeTurn = false;
+        managed.consecutiveErrors += 1;
+        const circuitOpen = managed.consecutiveErrors >= this.config.circuitBreakerThreshold;
+        if (circuitOpen) {
+          managed.circuitOpenUntilMs = Date.now() + this.config.circuitBreakerCooldownMs;
+        }
+        const message = redactSensitive(err instanceof Error ? err.message : String(err));
+        this.persistAndBroadcast(sessionId, "turn_error", {
+          message,
+          retryable: false,
+          consecutiveErrors: managed.consecutiveErrors,
+          circuitOpen,
+        });
+        this.setSessionStatus(sessionId, "error", "turn_error");
+      }
+    })();
+  }
+
+  resolvePermission(
+    sessionId: string,
+    requestId: string,
+    optionId: string
+  ): { ok: true } | { ok: false; code: string; message: string } {
+    const managed = this.managed.get(sessionId);
+    if (!managed) {
+      return {
+        ok: false,
+        code: "SESSION_NOT_ACTIVE",
+        message: "No active ACP session exists for this sessionId.",
+      };
+    }
+
+    const entry = managed.pendingPermissions.get(requestId);
+    if (!entry || entry.settled) {
+      return {
+        ok: false,
+        code: "PERMISSION_NOT_FOUND",
+        message: `No pending permission request found for requestId '${requestId}'.`,
+      };
+    }
+
+    if (optionId === "cancelled") {
+      entry.settle({ outcome: "cancelled" }, null, "user");
+      return { ok: true };
+    }
+
+    const matched = entry.options.find((opt) => opt.optionId === optionId);
+    if (!matched) {
+      return {
+        ok: false,
+        code: "INVALID_PERMISSION_OPTION",
+        message: `Option '${optionId}' is not offered by this permission request.`,
+      };
+    }
+
+    entry.settle({ outcome: "selected", optionId: matched.optionId }, matched.kind, "user");
+    return { ok: true };
+  }
+
+  async cancelTurn(sessionId: string): Promise<void> {
+    const managed = this.managed.get(sessionId);
+    if (!managed) return;
+
+    this.cancelAllPendingPermissions(managed, "cancel");
+    if (managed.activeTurn) {
+      try {
+        await managed.ctx.notify(acp.methods.agent.session.cancel, {
+          sessionId: managed.acpSessionId,
+        });
+      } catch {
+        // Agent may already be finishing or disconnected
+      }
+    }
+  }
+
+  private cancelAllPendingPermissions(
+    managed: ManagedSession,
+    reason: PermissionResolvedPayload["reason"]
+  ): void {
+    for (const entry of Array.from(managed.pendingPermissions.values())) {
+      entry.settle({ outcome: "cancelled" }, null, reason);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    const activeSessions = Array.from(this.managed.values());
+    for (const managed of activeSessions) {
+      managed.closing = true;
+      this.cancelAllPendingPermissions(managed, "shutdown");
+      managed.resolveShutdown();
+      try {
+        managed.proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    await Promise.allSettled(activeSessions.map((m) => m.proc.exited));
+    this.managed.clear();
+  }
+}

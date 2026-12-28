@@ -1,0 +1,138 @@
+import { useEffect, useMemo } from "react";
+import { Code2, GitCompareArrows, MessageSquareText } from "lucide-react";
+import { ChatTab } from "./components/ChatTab.tsx";
+import { CodeTab } from "./components/CodeTab.tsx";
+import { DiffsPreviewTab } from "./components/DiffsPreviewTab.tsx";
+import { NewProjectModal } from "./components/NewProjectModal.tsx";
+import { TopBar } from "./components/TopBar.tsx";
+import { deriveSessionView } from "./lib/events.ts";
+import { useIdeStore } from "./store/useIdeStore.ts";
+import type { TabId } from "./types.ts";
+
+export function App() {
+  const activeTab = useIdeStore((s) => s.activeTab);
+  const setActiveTab = useIdeStore((s) => s.setActiveTab);
+  const bootstrap = useIdeStore((s) => s.bootstrap);
+  const disconnectWs = useIdeStore((s) => s.disconnectWs);
+  const events = useIdeStore((s) => s.events);
+  const fileDirty = useIdeStore((s) => s.fileDirty);
+  const toast = useIdeStore((s) => s.toast);
+
+  useEffect(() => {
+    void bootstrap();
+    return () => {
+      disconnectWs();
+    };
+  }, [bootstrap, disconnectWs]);
+
+  const { pendingCount, diffCount } = useMemo(() => {
+    const view = deriveSessionView(events);
+    return {
+      pendingCount: view.pendingPermissions.length,
+      diffCount: view.diffs.length,
+    };
+  }, [events]);
+
+  const tabs: Array<{ id: TabId; label: string; icon: typeof MessageSquareText; badge?: number; dot?: "warn" }> = [
+    {
+      id: "chat",
+      label: "Chat",
+      icon: MessageSquareText,
+      badge: pendingCount > 0 ? pendingCount : undefined,
+    },
+    {
+      id: "code",
+      label: "Code",
+      icon: Code2,
+      dot: fileDirty ? "warn" : undefined,
+    },
+    {
+      id: "diffs",
+      label: "Diffs",
+      icon: GitCompareArrows,
+      badge: diffCount > 0 ? diffCount : undefined,
+    },
+  ];
+
+  return (
+    <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-canvas text-ink">
+      <TopBar />
+
+      <main className="flex-1 min-h-0 w-full overflow-hidden relative">
+        <div className={activeTab === "chat" ? "h-full w-full" : "hidden"}>
+          <ChatTab />
+        </div>
+        <div className={activeTab === "code" ? "h-full w-full" : "hidden"}>
+          <CodeTab />
+        </div>
+        <div className={activeTab === "diffs" ? "h-full w-full" : "hidden"}>
+          <DiffsPreviewTab />
+        </div>
+
+        {/* Transient toast */}
+        {toast && (
+          <div
+            role="status"
+            className={`pointer-events-none fixed left-1/2 -translate-x-1/2 bottom-[72px] z-50 max-w-[90vw] px-3.5 py-2 rounded-xl text-[12px] font-medium shadow-xl border ${
+              toast.kind === "ok"
+                ? "bg-elevated border-ok/40 text-ok"
+                : toast.kind === "err"
+                  ? "bg-elevated border-err/40 text-err"
+                  : "bg-elevated border-line-strong text-ink"
+            }`}
+          >
+            {toast.message}
+          </div>
+        )}
+      </main>
+
+      {/* Bottom 3-Tab Thumb Navigation */}
+      <nav
+        aria-label="Primary navigation"
+        className="pb-safe shrink-0 bg-surface border-t border-line z-30"
+      >
+        <div className="h-14 grid grid-cols-3">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`tab-${tab.id}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active ? "text-accent" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                {active && (
+                  <span className="absolute top-0 left-1/2 -translate-x-1/2 h-[2px] w-10 rounded-b-full bg-accent" />
+                )}
+                <div className="relative">
+                  <Icon className="w-[19px] h-[19px]" />
+                  {typeof tab.badge === "number" && (
+                    <span
+                      className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center leading-none ${
+                        tab.id === "chat"
+                          ? "bg-warn text-[#1f1600]"
+                          : "bg-accent text-[#041427]"
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                  {tab.dot === "warn" && (
+                    <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-warn" />
+                  )}
+                </div>
+                <span className="text-[11px] font-medium leading-none">{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <NewProjectModal />
+    </div>
+  );
+}

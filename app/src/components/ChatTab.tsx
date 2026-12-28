@@ -1,0 +1,490 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  MessageSquarePlus,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import { deriveSessionView, type ToolCallItem } from "../lib/events.ts";
+import { useIdeStore } from "../store/useIdeStore.ts";
+import type { PermissionOption, PermissionRequestPayload } from "../types.ts";
+import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
+
+function optionStyle(kind: string): string {
+  if (kind === "allow_once" || kind === "allow_always") {
+    return "bg-ok text-[#062116] font-semibold hover:brightness-110";
+  }
+  if (kind === "reject_once" || kind === "reject_always") {
+    return "bg-err/15 text-err border border-err/40 font-medium hover:bg-err/25";
+  }
+  return "bg-elevated text-ink border border-line-strong font-medium hover:bg-hover";
+}
+
+function formatPermissionInput(toolCall: PermissionRequestPayload["toolCall"]): string {
+  if (!toolCall) return "Agent requested permission to proceed.";
+  const raw = toolCall.rawInput;
+  if (raw && typeof raw.CommandLine === "string") {
+    return raw.CommandLine;
+  }
+  if (toolCall.title) return toolCall.title;
+  if (raw) {
+    try {
+      return JSON.stringify(raw, null, 2);
+    } catch {
+      return "Tool call";
+    }
+  }
+  return toolCall.name || "Tool call";
+}
+
+export function ChatTab() {
+  const events = useIdeStore((s) => s.events);
+  const sessions = useIdeStore((s) => s.sessions);
+  const activeSessionId = useIdeStore((s) => s.activeSessionId);
+  const sessionStatus = useIdeStore((s) => s.sessionStatus);
+  const sessionBusy = useIdeStore((s) => s.sessionBusy);
+  const activeProjectId = useIdeStore((s) => s.activeProjectId);
+  const composerText = useIdeStore((s) => s.composerText);
+  const setComposerText = useIdeStore((s) => s.setComposerText);
+  const codeContext = useIdeStore((s) => s.codeContext);
+  const setCodeContext = useIdeStore((s) => s.setCodeContext);
+  const selectSession = useIdeStore((s) => s.selectSession);
+  const startNewSession = useIdeStore((s) => s.startNewSession);
+  const sendPrompt = useIdeStore((s) => s.sendPrompt);
+  const sendPermissionResponse = useIdeStore((s) => s.sendPermissionResponse);
+  const cancelTurn = useIdeStore((s) => s.cancelTurn);
+  const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
+
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const view = useMemo(() => deriveSessionView(events), [events]);
+  const isRunning = sessionStatus === "running" || sessionStatus === "awaiting_approval";
+
+  useEffect(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [view.items.length, view.pendingPermissions.length]);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+  }, [composerText]);
+
+  const handleSend = async () => {
+    if (sending || isRunning || (!composerText.trim() && !codeContext)) return;
+    setSending(true);
+    try {
+      await sendPrompt();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full w-full min-h-0 overflow-hidden">
+      {/* Compact Session Strip */}
+      <div className="shrink-0 h-10 px-3 bg-surface/60 border-b border-line flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          {sessions.length > 0 ? (
+            <select
+              aria-label="Active session"
+              value={activeSessionId ?? ""}
+              onChange={(e) => {
+                if (e.target.value) void selectSession(e.target.value);
+              }}
+              className="h-7 max-w-full rounded-lg bg-elevated border border-line px-2 text-[11.5px] text-ink truncate focus:outline-none focus:border-accent"
+            >
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title || `Session ${s.id.slice(0, 6)}`}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="text-[11.5px] text-ink-muted truncate">
+              {activeProjectId ? "Ready for new chat" : "Select a project"}
+            </span>
+          )}
+          {sessionStatus === "running" && (
+            <span className="text-[10.5px] text-accent font-medium shrink-0 animate-pulse">
+              Working…
+            </span>
+          )}
+          {sessionStatus === "awaiting_approval" && (
+            <span className="text-[10.5px] text-warn font-medium shrink-0">
+              Approval needed
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={!activeProjectId || sessionBusy}
+          onClick={() => void startNewSession()}
+          data-testid="new-session-btn"
+          className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11.5px] font-medium text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
+        >
+          <MessageSquarePlus className="w-3.5 h-3.5 text-accent" />
+          New
+        </button>
+      </div>
+
+      {/* Scrollable Message & Event Feed */}
+      <div
+        ref={feedRef}
+        className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3"
+      >
+        {!activeProjectId ? (
+          <EmptyState
+            title="No project open"
+            desc="Create a project folder on your Devbox to start coding with Antigravity."
+            actionLabel="New Project"
+            onAction={() => setProjectModalOpen(true)}
+          />
+        ) : view.items.length === 0 && view.pendingPermissions.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10">
+            <div className="w-11 h-11 rounded-2xl bg-elevated border border-line flex items-center justify-center mb-3">
+              <Sparkles className="w-5 h-5 text-accent" />
+            </div>
+            <h3 className="text-[14.5px] font-semibold text-ink mb-1">
+              Antigravity Mobile
+            </h3>
+            <p className="text-[12.5px] text-ink-muted leading-relaxed max-w-[260px]">
+              Send a prompt to edit files, run commands, or review diffs right from your phone.
+            </p>
+          </div>
+        ) : (
+          view.items.map((item) => {
+            switch (item.kind) {
+              case "user":
+                return (
+                  <div key={item.id} className="flex justify-end">
+                    <div className="max-w-[88%] rounded-2xl rounded-br-sm bg-accent-dim text-white px-3.5 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
+                      {item.text}
+                    </div>
+                  </div>
+                );
+
+              case "thought":
+                return <ThinkingBlock key={item.id} text={item.text} />;
+
+              case "assistant":
+                return (
+                  <div key={item.id} className="w-full pr-2">
+                    <SimpleMarkdown text={item.text} />
+                  </div>
+                );
+
+              case "tool":
+                return <ToolCallCard key={item.id} tool={item.tool} />;
+
+              case "permission_resolved":
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-2 text-[11.5px] text-ink-muted px-2.5 py-1.5 rounded-lg bg-surface border border-line"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0" />
+                    <span className="truncate">
+                      Permission {item.payload.outcome.outcome === "selected" ? item.payload.outcome.optionId : "cancelled"}
+                    </span>
+                  </div>
+                );
+
+              case "turn_complete":
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-2 text-[11px] text-ink-dim pt-1"
+                  >
+                    <span className="h-px flex-1 bg-line" />
+                    <span>
+                      Done
+                      {typeof item.durationMs === "number"
+                        ? ` · ${(item.durationMs / 1000).toFixed(1)}s`
+                        : ""}
+                    </span>
+                    <span className="h-px flex-1 bg-line" />
+                  </div>
+                );
+
+              case "error":
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-xl bg-err/10 border border-err/30 px-3 py-2.5 flex items-start gap-2 text-[12.5px] text-err"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="break-words">{item.message}</span>
+                  </div>
+                );
+            }
+          })
+        )}
+      </div>
+
+      {/* Sticky Permission Approval Cards */}
+      {view.pendingPermissions.length > 0 && (
+        <div
+          className="shrink-0 px-3 py-2 bg-surface border-t border-warn/40 space-y-2"
+          data-testid="permission-card-dock"
+        >
+          {view.pendingPermissions.map((req) => (
+            <PermissionApprovalCard
+              key={req.requestId}
+              req={req}
+              onRespond={(optionId) => sendPermissionResponse(req.requestId, optionId)}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Bottom Composer */}
+      <div className="shrink-0 px-2.5 py-2 bg-surface border-t border-line">
+        {codeContext && (
+          <div
+            data-testid="composer-context-chip"
+            className="mb-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-accent/10 border border-accent/30"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Code2 className="w-3.5 h-3.5 text-accent shrink-0" />
+              <span className="text-[11.5px] font-mono text-accent truncate">
+                {codeContext.filePath}:{codeContext.startLine}-{codeContext.endLine}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCodeContext(null)}
+              className="p-0.5 rounded text-ink-muted hover:text-ink"
+              aria-label="Remove attached context"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={composerText}
+            onChange={(e) => setComposerText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            data-testid="chat-composer-input"
+            placeholder={activeProjectId ? "Message Antigravity…" : "Create a project first…"}
+            className="flex-1 min-h-[40px] max-h-[120px] resize-none rounded-xl bg-canvas border border-line focus:border-accent focus:outline-none px-3 py-2 text-[13.5px] text-ink placeholder:text-ink-dim leading-snug"
+          />
+
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={cancelTurn}
+              data-testid="cancel-turn-btn"
+              className="h-10 w-10 rounded-xl bg-err/20 border border-err/40 text-err flex items-center justify-center shrink-0 hover:bg-err/30"
+              aria-label="Cancel turn"
+            >
+              <Square className="w-4 h-4 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={sending || sessionBusy || (!composerText.trim() && !codeContext)}
+              onClick={() => void handleSend()}
+              data-testid="send-prompt-btn"
+              className="h-10 w-10 rounded-xl bg-accent-dim text-white flex items-center justify-center shrink-0 disabled:opacity-40 hover:bg-accent"
+              aria-label="Send prompt"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ThinkingBlock({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-xl bg-surface border border-line overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-2 flex items-center gap-1.5 text-left text-[11.5px] text-ink-muted hover:text-ink"
+      >
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+        )}
+        <span className="font-medium text-warn/90">Thinking</span>
+        {!open && (
+          <span className="truncate text-ink-dim ml-1 flex-1">
+            {text.replace(/\s+/g, " ").slice(0, 70)}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div className="px-3 pb-2.5 pt-0.5 text-[12px] leading-relaxed text-ink-muted whitespace-pre-wrap break-words border-t border-line/60">
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolCallCard({ tool }: { tool: ToolCallItem }) {
+  const [open, setOpen] = useState(false);
+  const statusColor =
+    tool.status === "completed"
+      ? "bg-ok"
+      : tool.status === "failed" || tool.status === "error"
+        ? "bg-err"
+        : tool.status === "pending"
+          ? "bg-warn"
+          : "bg-accent animate-pulse";
+
+  const outputText = tool.contentTexts.join("\n").trim();
+
+  return (
+    <div className="rounded-xl bg-elevated border border-line overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-2 flex items-center gap-2 text-left"
+      >
+        {tool.kind === "execute" ? (
+          <Terminal className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+        ) : (
+          <Wrench className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+        )}
+        <span className="text-[12px] font-mono text-ink truncate flex-1">{tool.title}</span>
+        <span className={`w-2 h-2 rounded-full shrink-0 ${statusColor}`} title={tool.status} />
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 text-ink-dim shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-ink-dim shrink-0" />
+        )}
+      </button>
+
+      {open && (
+        <div className="px-3 pb-2.5 pt-1 border-t border-line space-y-2 text-[11.5px] font-mono">
+          {tool.rawInput !== undefined && (
+            <pre className="p-2 rounded-lg bg-canvas text-ink-muted overflow-x-auto m-0 max-h-40">
+              {typeof tool.rawInput === "string"
+                ? tool.rawInput
+                : JSON.stringify(tool.rawInput, null, 2)}
+            </pre>
+          )}
+          {outputText && (
+            <pre className="p-2 rounded-lg bg-canvas text-ink overflow-x-auto m-0 max-h-48 whitespace-pre-wrap break-words">
+              {outputText}
+            </pre>
+          )}
+          {tool.diffs.length > 0 && (
+            <div className="text-[11px] text-accent">
+              {tool.diffs.length} file diff{tool.diffs.length === 1 ? "" : "s"} available in Diffs tab
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PermissionApprovalCard({
+  req,
+  onRespond,
+}: {
+  req: PermissionRequestPayload;
+  onRespond: (optionId: string) => void;
+}) {
+  const [clicked, setClicked] = useState<string | null>(null);
+
+  return (
+    <div
+      data-testid="permission-card"
+      className="rounded-xl bg-elevated border border-warn/50 p-3 space-y-2.5 shadow-lg"
+    >
+      <div className="flex items-start gap-2">
+        <ShieldAlert className="w-4 h-4 text-warn shrink-0 mt-0.5" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[12.5px] font-semibold text-ink">
+            Approval required
+          </div>
+          <div className="text-[11px] text-ink-muted truncate">
+            {req.toolCall?.name || req.toolCall?.kind || "tool"}
+          </div>
+        </div>
+      </div>
+
+      <pre className="p-2 rounded-lg bg-canvas border border-line text-[11.5px] font-mono text-ink overflow-x-auto max-h-24 m-0 whitespace-pre-wrap break-all">
+        {formatPermissionInput(req.toolCall)}
+      </pre>
+
+      <div className="flex items-center gap-2 flex-wrap">
+        {req.options.map((opt: PermissionOption) => (
+          <button
+            key={opt.optionId}
+            type="button"
+            disabled={clicked !== null}
+            data-testid={`perm-btn-${opt.optionId}`}
+            data-option-kind={opt.kind}
+            onClick={() => {
+              setClicked(opt.optionId);
+              onRespond(opt.optionId);
+            }}
+            className={`flex-1 min-w-[96px] h-9 px-3 rounded-lg text-[12.5px] transition-all disabled:opacity-50 ${optionStyle(opt.kind)}`}
+          >
+            {clicked === opt.optionId ? `${opt.name}…` : opt.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({
+  title,
+  desc,
+  actionLabel,
+  onAction,
+}: {
+  title: string;
+  desc: string;
+  actionLabel: string;
+  onAction: () => void;
+}) {
+  return (
+    <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10">
+      <h3 className="text-[14.5px] font-semibold text-ink mb-1">{title}</h3>
+      <p className="text-[12.5px] text-ink-muted mb-4 max-w-[260px]">{desc}</p>
+      <button
+        type="button"
+        onClick={onAction}
+        className="h-9 px-4 rounded-xl bg-accent-dim text-white text-[12.5px] font-medium hover:bg-accent"
+      >
+        {actionLabel}
+      </button>
+    </div>
+  );
+}

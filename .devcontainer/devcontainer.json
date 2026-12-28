@@ -1,0 +1,32 @@
+{
+  "name": "Antigravity Mobile IDE",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": ".."
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/sshd:1": {}
+  },
+  "remoteUser": "vscode",
+  "remoteEnv": {
+    "PATH": "/home/vscode/.local/bin:/usr/local/bin:${containerEnv:PATH}",
+    "PROJECTS_ROOT": "/home/vscode/projects",
+    "HOST": "0.0.0.0",
+    "PORT": "8787"
+  },
+  "forwardPorts": [8787],
+  "portsAttributes": {
+    "8787": {
+      "label": "Antigravity Mobile IDE",
+      "visibility": "private",
+      "onAutoForward": "silent"
+    }
+  },
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "postCreateCommand": "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\" && mkdir -p /home/vscode/projects /home/vscode/.gemini/antigravity-cli && bun install && bun run --cwd app build",
+  "postStartCommand": "bash bridge/scripts/start-devbox.sh"
+}
