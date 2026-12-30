@@ -980,6 +980,38 @@ export class AcpSessionManager {
           rawParams: safeCloneForEvent(params),
         };
 
+        if (signal.aborted) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+
+        // Respect persisted execution mode (Request Review / Auto / Always Proceed).
+        // Return directly from onRequest BEFORE creating a pending Promise — returning inside
+        // a Promise executor silently drops the return value and hangs `agy` indefinitely.
+        const currentMode = this.getExecutionMode();
+        if (currentMode === "always-proceed" || currentMode === "auto") {
+          const allowOpt = pickAllowOption(normalizedOptions);
+          const decision =
+            currentMode === "always-proceed"
+              ? { safe: true, reason: "Always Proceed mode" }
+              : classifyAutoApproval(payload, managed.projectPath);
+
+          if (allowOpt && decision.safe) {
+            const resolvedPayload: PermissionResolvedPayload = {
+              requestId: uniqueRequestId,
+              acpRequestId,
+              outcome: { outcome: "selected", optionId: allowOpt.optionId },
+              selectedKind: allowOpt.kind,
+              reason: "auto_approved",
+              autoApproved: true,
+              safetyReason: decision.reason,
+              title: summary.title,
+              command: summary.command,
+            };
+            this.persistAndBroadcast(sessionId, "permission_resolved", resolvedPayload);
+            return { outcome: resolvedPayload.outcome };
+          }
+        }
+
         return new Promise<acp.RequestPermissionResponse>((resolvePromise) => {
           const entry: PendingPermissionEntry = {
             requestId: uniqueRequestId,
@@ -1031,34 +1063,6 @@ export class AcpSessionManager {
           }
           signal.addEventListener("abort", onAbort, { once: true });
           entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-
-          // Respect persisted execution mode (Request Review / Auto / Always Proceed).
-          // On Linux Codespaces without OS sandboxing, `agy` may still emit requestPermission
-          // even when accept-edits is set; safely auto-approve allowlisted workspace commands in Auto mode.
-          const currentMode = this.getExecutionMode();
-          if (currentMode === "always-proceed" || currentMode === "auto") {
-            const allowOpt = pickAllowOption(normalizedOptions);
-            const decision =
-              currentMode === "always-proceed"
-                ? { safe: true, reason: "Always Proceed mode" }
-                : classifyAutoApproval(payload, managed.projectPath);
-
-            if (allowOpt && decision.safe) {
-              const resolvedPayload: PermissionResolvedPayload = {
-                requestId: uniqueRequestId,
-                acpRequestId,
-                outcome: { outcome: "selected", optionId: allowOpt.optionId },
-                selectedKind: allowOpt.kind,
-                reason: "auto_approved",
-                autoApproved: true,
-                safetyReason: decision.reason,
-                title: summary.title,
-                command: summary.command,
-              };
-              this.persistAndBroadcast(sessionId, "permission_resolved", resolvedPayload);
-              return { outcome: resolvedPayload.outcome };
-            }
-          }
 
           // Record and persist permission payload BEFORE broadcasting awaiting_approval
           // so no client can ever see "Approval needed" without the full payload.

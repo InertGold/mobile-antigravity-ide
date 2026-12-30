@@ -38,11 +38,12 @@ async function waitForServer(url: string, timeoutMs = 4000): Promise<void> {
 }
 
 describe("buildStaticServerCommand", () => {
-  test("prefers bun static server when python3 is absent and falls back to python3 if bun is absent", () => {
+  test("prefers short bun static-server.ts script (<=1000 chars) when python3 is absent and falls back to python3 if bun is absent", () => {
     const bunCmd = buildStaticServerCommand(8000, { hasBun: true, hasPython3: false });
-    expect(bunCmd.command).toContain("bun -e");
-    expect(bunCmd.command).toContain("Bun.serve");
+    expect(bunCmd.command).toContain("static-server.ts 8000");
+    expect(bunCmd.command.length).toBeLessThanOrEqual(1000);
     expect(bunCmd.command).not.toContain("python3");
+    expect(bunCmd.command).not.toContain("bun -e");
     expect(bunCmd.command).not.toContain("bun ./index.html");
 
     const pyCmd = buildStaticServerCommand(8000, { hasBun: false, hasPython3: true });

@@ -23,11 +23,19 @@ describe("command execution safety classifier (Auto mode)", () => {
       "python3 -m http.server 8000",
       "mkdir -p src/components",
       "find src -name '*.ts'",
+      'curl -s --max-time 1 http://localhost:8080/ >/dev/null && echo "STILL_RUNNING" || echo "CLOSED"',
+      "curl -sI http://127.0.0.1:3000/health",
+      'for cls in kpi-grid kpi-card form-group btn-danger; do printf "%s: %s\\n" "$cls" "$(grep -c "\\\\.$cls\\b" styles.css)"; done',
+      'grep -nE "class=\\"(stats|grid)\\"" app.js | head -n 60 && echo "---" && grep -nE "^\\.(btn|card)" styles.css | head -n 50',
     ];
 
     for (const cmd of safeCmds) {
       const res = classifyAutoApproval({ command: cmd, title: "run_command", toolCall: null }, WORKSPACE);
-      expect(res.safe).toBe(true);
+      expect({ cmd, safe: res.safe, reason: res.safe ? "ok" : res.reason }).toEqual({
+        cmd,
+        safe: true,
+        reason: "ok",
+      });
     }
   });
 
@@ -46,6 +54,15 @@ describe("command execution safety classifier (Auto mode)", () => {
       "chmod +x deploy.sh",
       "ls $(whoami)",
       "npm publish",
+      "curl https://example.com",
+      "curl -X POST http://localhost:8080/api",
+      "curl -d 'a=1' http://localhost:8080/api",
+      "curl -o page.html http://localhost:8080/",
+      "for f in a b; do rm $f; done",
+      "for f in a b; do echo hi > $f; done",
+      "for u in a b; do curl https://example.com; done",
+      "echo hello > output.txt",
+      "grep foo src >> results.log",
     ];
 
     for (const cmd of riskyCmds) {

@@ -7,18 +7,21 @@ export interface AutoApprovalDecision {
 }
 
 const HARD_DENY_RE =
-  /(?:^|[\s;|&])(?:sudo|su|doas|chmod|chown|chgrp|rm|rmdir|shred|dd|mkfs|fdisk|mount|umount|systemctl|service|crontab|kill|pkill|killall|reboot|shutdown|poweroff|halt|curl|wget|ssh|scp|rsync|sftp|nc|netcat|socat|telnet|ftp|nmap|gh|docker|podman|kubectl|terraform|aws|gcloud|az|eval|exec|env|printenv|export|source|unset|alias)\b/i;
+  /(?:^|[\s;|&])(?:sudo|su|doas|chmod|chown|chgrp|rm|rmdir|shred|dd|mkfs|fdisk|mount|umount|systemctl|service|crontab|kill|pkill|killall|reboot|shutdown|poweroff|halt|wget|ssh|scp|rsync|sftp|nc|netcat|socat|telnet|ftp|nmap|gh|docker|podman|kubectl|terraform|aws|gcloud|az|eval|exec|env|printenv|export|source|unset|alias)\b/i;
 
 const INLINE_EXEC_RE =
   /(?:^|[\s;|&])(?:(?:bun|node|deno|perl|ruby)\s+(?:-e|--eval|-p|--print|eval)\b|(?:python|python3)\s+-c\b|(?:sh|bash|zsh|dash|fish)\s+-c\b)/i;
 
 const DANGEROUS_SHELL_SYNTAX_RE = /\$\(|`|<\(|>\(/;
 const PATH_TRAVERSAL_RE = /(?:^|[\s"'=/])\.\.(?:$|[\s"'/])/;
+const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#].*)?$/i;
+const FOR_LOOP_RE = /^for\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+in\s+([^;]+?)\s*;\s*do\s+([\s\S]+?)\s*;\s*done$/;
+const SAFE_LOOP_ITEM_RE = /^[a-zA-Z0-9._:/-]+$/;
 
 const SAFE_SCRIPT_NAME_RE =
   /^(?:dev|start|build|test|lint|typecheck|check|preview|format|fmt|serve|compile|storybook)(?::[a-zA-Z0-9._-]+)?$/;
 
-const SAFE_READ_BINS = new Set([
+const PURE_READ_ONLY_BINS = new Set([
   "ls",
   "ll",
   "pwd",
@@ -55,9 +58,9 @@ const SAFE_READ_BINS = new Set([
   "false",
   "test",
   "[",
-  "mkdir",
-  "touch",
 ]);
+
+const SAFE_READ_BINS = new Set([...PURE_READ_ONLY_BINS, "mkdir", "touch"]);
 
 const SAFE_RUNNER_TOOLS = new Set([
   "tsc",
@@ -134,17 +137,212 @@ function hasOutsideWorkspacePath(tokens: string[], projectPath: string): boolean
   return false;
 }
 
-function hasUnsafeRedirection(segment: string, projectPath: string): boolean {
-  const re = /(?:\d*>>?|<)\s*("[^"]*"|'[^']*'|[^\s;|&]+)/g;
+function hasUnsafeRedirection(segment: string): boolean {
+  // Strip quoted strings so regexes/echo literals like `class="foo"` or `"a > b"` aren't misread.
+  const unquoted = segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "");
+  const re = /(?:\d*>>?|<)\s*([^\s;|&]+)/g;
   let match: RegExpExecArray | null;
-  while ((match = re.exec(segment)) !== null) {
+  while ((match = re.exec(unquoted)) !== null) {
     const target = (match[1] ?? "").trim();
-    if (!target || target.startsWith("&")) continue; // e.g. 2>&1
-    if (!isPathInsideWorkspace(target, projectPath)) {
-      return true;
-    }
+    if (!target || target.startsWith("&") || target === "/dev/null") continue; // allow 2>&1 and >/dev/null
+    return true;
   }
   return false;
+}
+
+function isSafeLocalhostCurl(tokens: string[]): AutoApprovalDecision {
+  const mutatingFlags = new Set([
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "--data-ascii",
+    "--json",
+    "-F",
+    "--form",
+    "--form-string",
+    "-T",
+    "--upload-file",
+    "-o",
+    "--output",
+    "-O",
+    "--remote-name",
+    "-K",
+    "--config",
+    "-u",
+    "--user",
+    "-D",
+    "--dump-header",
+    "-c",
+    "--cookie-jar",
+  ]);
+  const valueFlags = new Set([
+    "--max-time",
+    "-m",
+    "--connect-timeout",
+    "-H",
+    "--header",
+    "-A",
+    "--user-agent",
+    "-w",
+    "--write-out",
+    "-X",
+    "--request",
+  ]);
+
+  let sawUrl = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (mutatingFlags.has(tok) || [...mutatingFlags].some((f) => tok.startsWith(`${f}=`))) {
+      return { safe: false, reason: `curl flag '${tok}' requires review.` };
+    }
+    if (tok === "-X" || tok === "--request") {
+      const method = (tokens[i + 1] ?? "").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        return { safe: false, reason: `curl HTTP method '${method || "?"}' requires review.` };
+      }
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-X") && tok.length > 2) {
+      const method = tok.slice(2).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        return { safe: false, reason: `curl HTTP method '${method}' requires review.` };
+      }
+      continue;
+    }
+    if (tok.startsWith("--request=")) {
+      const method = tok.slice("--request=".length).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        return { safe: false, reason: `curl HTTP method '${method}' requires review.` };
+      }
+      continue;
+    }
+    if (valueFlags.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok === ">/dev/null" || tok === "2>/dev/null" || tok === "2>&1" || tok === "1>&2") {
+      continue;
+    }
+    if (tok === ">" || tok === "2>") {
+      const nextTok = tokens[i + 1] ?? "";
+      if (nextTok === "/dev/null") {
+        i += 1;
+        continue;
+      }
+      return { safe: false, reason: "curl redirection requires review." };
+    }
+    if (tok.startsWith("-")) continue;
+
+    if (!LOCALHOST_URL_RE.test(tok)) {
+      return { safe: false, reason: "curl is only auto-approved for localhost/127.0.0.1 URLs." };
+    }
+    sawUrl = true;
+  }
+
+  return sawUrl
+    ? { safe: true, reason: "Safe localhost curl check" }
+    : { safe: false, reason: "curl without an explicit localhost URL requires review." };
+}
+
+function isSafeReadOnlySubCommand(cmd: string, projectPath: string): AutoApprovalDecision {
+  const trimmed = cmd.trim();
+  if (!trimmed) return { safe: false, reason: "Empty substitution requires review." };
+  if (DANGEROUS_SHELL_SYNTAX_RE.test(trimmed)) {
+    return { safe: false, reason: "Nested command substitution requires review." };
+  }
+  if (HARD_DENY_RE.test(trimmed) || INLINE_EXEC_RE.test(trimmed) || PATH_TRAVERSAL_RE.test(trimmed)) {
+    return { safe: false, reason: "Restricted command inside substitution requires review." };
+  }
+  if (hasUnsafeRedirection(trimmed)) {
+    return { safe: false, reason: "Redirection inside inspection command requires review." };
+  }
+
+  const segments = splitShellSegments(trimmed);
+  for (const seg of segments) {
+    const tokens = tokenizeSimple(seg.trim());
+    if (tokens.length === 0) continue;
+    if (hasOutsideWorkspacePath(tokens, projectPath)) {
+      return { safe: false, reason: "References a path outside the project folder." };
+    }
+    const bin = tokens[0]!.toLowerCase();
+    if (bin === "find") {
+      if (tokens.some((t) => /^-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)$/i.test(t))) {
+        return { safe: false, reason: "find with mutating/exec flag requires review." };
+      }
+      continue;
+    }
+    if (bin === "sed") {
+      if (tokens.some((t) => /^(-i|--in-place)/.test(t)) || !tokens.includes("-n")) {
+        return { safe: false, reason: "Non-readonly sed requires review." };
+      }
+      continue;
+    }
+    if (!PURE_READ_ONLY_BINS.has(bin)) {
+      return { safe: false, reason: `Command '${bin}' is not read-only.` };
+    }
+  }
+  return { safe: true, reason: "Read-only workspace inspection" };
+}
+
+function extractSimpleSubstitutions(body: string): { sanitized: string; inners: string[] } | null {
+  const inners: string[] = [];
+  let sanitized = "";
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === "$" && body[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < body.length && depth > 0) {
+        if (body[j] === "$" && body[j + 1] === "(") {
+          return null; // Reject nested $(...)
+        }
+        if (body[j] === "(") depth += 1;
+        else if (body[j] === ")") depth -= 1;
+        j += 1;
+      }
+      if (depth !== 0) return null;
+      inners.push(body.slice(i + 2, j - 1));
+      sanitized += "__SUB__";
+      i = j;
+      continue;
+    }
+    sanitized += body[i]!;
+    i += 1;
+  }
+  return { sanitized, inners };
+}
+
+function isSafeReadOnlyLoop(command: string, projectPath: string): AutoApprovalDecision | null {
+  const match = FOR_LOOP_RE.exec(command.trim());
+  if (!match) return null;
+  const itemsRaw = (match[2] ?? "").trim();
+  const bodyRaw = (match[3] ?? "").trim();
+
+  if (bodyRaw.includes("`") || bodyRaw.includes("<(") || bodyRaw.includes(">(")) {
+    return { safe: false, reason: "Unsafe shell syntax inside loop requires review." };
+  }
+
+  const items = itemsRaw.split(/\s+/).filter(Boolean);
+  if (items.length === 0 || items.some((it) => !SAFE_LOOP_ITEM_RE.test(it) || it.includes(".."))) {
+    return { safe: false, reason: "Dynamic loop items require review." };
+  }
+
+  const extracted = extractSimpleSubstitutions(bodyRaw);
+  if (!extracted) {
+    return { safe: false, reason: "Nested or unclosed substitution in loop requires review." };
+  }
+
+  for (const inner of extracted.inners) {
+    const innerDecision = isSafeReadOnlySubCommand(inner, projectPath);
+    if (!innerDecision.safe) return innerDecision;
+  }
+
+  const bodyDecision = isSafeReadOnlySubCommand(extracted.sanitized, projectPath);
+  if (!bodyDecision.safe) return bodyDecision;
+  return { safe: true, reason: "Read-only workspace inspection loop" };
 }
 
 function isSafeSegment(segment: string, projectPath: string): AutoApprovalDecision {
@@ -163,8 +361,8 @@ function isSafeSegment(segment: string, projectPath: string): AutoApprovalDecisi
   if (PATH_TRAVERSAL_RE.test(trimmed)) {
     return { safe: false, reason: "Parent directory traversal requires review." };
   }
-  if (hasUnsafeRedirection(trimmed, projectPath)) {
-    return { safe: false, reason: "Redirection targets outside workspace." };
+  if (hasUnsafeRedirection(trimmed)) {
+    return { safe: false, reason: "File redirection requires review." };
   }
 
   const tokens = tokenizeSimple(trimmed);
@@ -177,6 +375,10 @@ function isSafeSegment(segment: string, projectPath: string): AutoApprovalDecisi
   const bin = tokens[0]!.toLowerCase();
   const arg1 = (tokens[1] ?? "").toLowerCase();
   const arg2 = tokens[2] ?? "";
+
+  if (bin === "curl") {
+    return isSafeLocalhostCurl(tokens);
+  }
 
   if (bin === "cd") {
     const dest = tokens[1] ?? "";
@@ -362,6 +564,12 @@ export function classifyAutoApproval(
   const command = typeof payload.command === "string" ? payload.command.trim() : "";
   if (!command) {
     return { safe: false, reason: "Unknown tool action requires review." };
+  }
+
+  // Handle single safe read-only workspace inspection loops (e.g. `for cls in ...; do printf ... "$(grep -c ...)"; done`).
+  const loopDecision = isSafeReadOnlyLoop(command, projectPath);
+  if (loopDecision !== null) {
+    return loopDecision;
   }
 
   const segments = splitShellSegments(command);

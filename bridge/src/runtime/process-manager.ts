@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { childEnvWithoutPort } from "../config.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
 import type {
@@ -23,8 +23,9 @@ const SCRIPT_PRIORITY = ["dev", "start", "serve", "preview", "build", "test", "l
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /**
- * Generates a working static file server command preferring Bun (always installed in the
- * Devbox image, no auto-bundling of vanilla HTML/CSS/JS sites, strict path-traversal guard).
+ * Generates a short, clean static file server command (<1000 chars for StartProcessRequestSchema)
+ * preferring Bun with the dedicated `static-server.ts` helper (no auto-bundling of vanilla sites,
+ * full MIME types, `index.html` fallback, and strict path-traversal guard).
  */
 export function buildStaticServerCommand(
   port = 8000,
@@ -34,27 +35,10 @@ export function buildStaticServerCommand(
   const hasPython3 = runtimes?.hasPython3 ?? Boolean(Bun.which("python3"));
 
   if (hasBun) {
-    // Double-quotes only inside JS so the command works cleanly inside sh -c "..." or single quotes.
-    const js = [
-      'const path=require("node:path");',
-      "const root=process.cwd();",
-      'const MIME={".html":"text/html; charset=utf-8",".htm":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".mjs":"text/javascript; charset=utf-8",".json":"application/json; charset=utf-8",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".gif":"image/gif",".webp":"image/webp",".ico":"image/x-icon",".woff":"font/woff",".woff2":"font/woff2",".ttf":"font/ttf",".txt":"text/plain; charset=utf-8",".xml":"application/xml",".wasm":"application/wasm",".map":"application/json"};',
-      `const srv=Bun.serve({port:${port},hostname:"127.0.0.1",async fetch(req){`,
-      'const u=new URL(req.url);let p="/";',
-      'try{p=decodeURIComponent(u.pathname);}catch{return new Response("Bad Request",{status:400});}',
-      'if(p.includes("\\0"))return new Response("Bad Request",{status:400});',
-      'const rel=p==="/"||p.endsWith("/")?p+"index.html":p;',
-      'const fp=path.resolve(root,"."+rel);',
-      'if(fp!==root&&!fp.startsWith(root+path.sep))return new Response("Forbidden",{status:403});',
-      'const f=Bun.file(fp);',
-      'if(!(await f.exists()))return new Response("Not Found",{status:404});',
-      'const ext=path.extname(fp).toLowerCase();',
-      'return new Response(f,{headers:{"Content-Type":MIME[ext]||f.type||"application/octet-stream"}});',
-      "}});",
-      'console.log("Static server listening on http://localhost:"+srv.port);',
-    ].join("");
+    const scriptPath = resolve(import.meta.dir, "static-server.ts");
+    const quotedPath = /\s/.test(scriptPath) ? JSON.stringify(scriptPath) : scriptPath;
     return {
-      command: `bun -e '${js}'`,
+      command: `bun ${quotedPath} ${port}`,
       hint: `Bun static server on :${port}`,
     };
   }
@@ -66,8 +50,10 @@ export function buildStaticServerCommand(
     };
   }
 
+  const scriptPath = resolve(import.meta.dir, "static-server.ts");
+  const quotedPath = /\s/.test(scriptPath) ? JSON.stringify(scriptPath) : scriptPath;
   return {
-    command: `bun -e 'const s=Bun.serve({port:${port},hostname:"127.0.0.1",fetch:()=>new Response("OK")});console.log("http://localhost:"+s.port);'`,
+    command: `bun ${quotedPath} ${port}`,
     hint: `Static server on :${port}`,
   };
 }

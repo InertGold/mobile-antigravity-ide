@@ -81,6 +81,15 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (msg.method === "session/set_config_option") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions: [] },
+    });
+    return;
+  }
+
   if (msg.method === "session/prompt") {
     pendingPromptRpcId = msg.id;
     permSeq += 1;
@@ -525,5 +534,80 @@ describe("ACP permission replay, cancel cleanup, and daemon enrichment", () => {
     }
     expect(seenIds.size).toBe(2);
     c.ws.close();
+  });
+
+  test("regression: cancel -> switch to always-proceed -> auto-approve run_command resolves ACP RPC and completes turn", async () => {
+    const sessRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId }),
+    });
+    const { session } = (await sessRes.json()) as { session: { id: string } };
+    const c = await openWs(`${wsBase}/ws?sessionId=${session.id}&last_event_id=0`);
+    await c.waitFor((f) => f.kind === "replay_complete", "replay_complete");
+
+    // Turn 1: prompt emits pending permission, then user cancels turn
+    c.ws.send(JSON.stringify({ type: "prompt", text: "first turn" }));
+    await c.waitFor(
+      (f) => f.kind === "event" && f.type === "session/request_permission",
+      "first perm"
+    );
+    c.ws.send(JSON.stringify({ type: "cancel" }));
+    await c.waitFor(
+      (f) => f.kind === "event" && f.type === "turn_complete",
+      "first turn cancelled"
+    );
+
+    // Switch execution mode to always-proceed ("Proceed")
+    const modeRes = await fetch(`${baseUrl}/api/sessions/${session.id}/mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "always-proceed" }),
+    });
+    expect(modeRes.status).toBe(200);
+
+    try {
+      // Turn 2: must immediately respond to mock agy's JSON-RPC request_permission and finish end_turn!
+      c.ws.send(JSON.stringify({ type: "prompt", text: "Close it" }));
+      const autoResolved = await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "permission_resolved" &&
+          (f.payload as { autoApproved?: boolean }).autoApproved === true,
+        "auto_approved event",
+        4000
+      );
+      expect((autoResolved as { payload: { reason?: string } }).payload.reason).toBe(
+        "auto_approved"
+      );
+
+      const agentMsg = await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "agent_message_chunk" &&
+          JSON.stringify(f.payload).includes("perm_outcome="),
+        "mock agy received RPC response",
+        4000
+      );
+      expect(JSON.stringify(agentMsg)).toContain("opt_allow_once");
+
+      const done = await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "turn_complete" &&
+          (f.payload as { stopReason?: string }).stopReason === "end_turn",
+        "second turn completed",
+        4000
+      );
+      expect(done.kind).toBe("event");
+    } finally {
+      // Reset mode back to default so test suite leaves store clean
+      await fetch(`${baseUrl}/api/preferences/mode`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "default" }),
+      });
+      c.ws.close();
+    }
   });
 });
