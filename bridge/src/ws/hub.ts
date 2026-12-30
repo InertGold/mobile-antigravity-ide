@@ -2,6 +2,7 @@ import type { WSContext } from "hono/ws";
 import type { EventStore } from "../db/store.ts";
 import type {
   BridgeEvent,
+  PermissionRequestPayload,
   SessionStatus,
   WsEventFrame,
   WsReplayCompleteFrame,
@@ -42,7 +43,8 @@ export class WsHub {
     ws: WSContext,
     lastEventId: number,
     status: SessionStatus,
-    pendingPermissionRequestIds: string[]
+    pendingPermissionRequestIds: string[],
+    pendingPermissions: PermissionRequestPayload[] = []
   ): { replayedCount: number; latestEventId: number } {
     const key = getSocketKey(ws);
     const sub: Subscriber = {
@@ -74,14 +76,26 @@ export class WsHub {
         ? (missed[missed.length - 1]?.event_id ?? lastEventId)
         : Math.max(lastEventId, this.store.getLatestEventId(sessionId));
 
+    const effectivePendingIds =
+      pendingPermissions.length > 0
+        ? pendingPermissions.map((p) => p.requestId)
+        : pendingPermissionRequestIds;
+    const effectiveStatus: SessionStatus =
+      pendingPermissions.length > 0
+        ? "awaiting_approval"
+        : status === "awaiting_approval"
+          ? "idle"
+          : status;
+
     const replayDone: WsReplayCompleteFrame = {
       kind: "replay_complete",
       sessionId,
       lastEventId,
       latestEventId,
       replayedCount: missed.length,
-      status,
-      pendingPermissionRequestIds,
+      status: effectiveStatus,
+      pendingPermissionRequestIds: effectivePendingIds,
+      pendingPermissions,
     };
 
     if (!safeSend(sub, replayDone)) {

@@ -1,0 +1,89 @@
+import { describe, expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PermissionApprovalCard, PermissionResyncBar } from "./ChatTab.tsx";
+
+describe("ChatTab sticky permission approval bar", () => {
+  test("renders Allow, Allow for Session, and Deny buttons plus Daemon badge for IsDaemon CommandLine payloads", () => {
+    const html = renderToStaticMarkup(
+      <PermissionApprovalCard
+        req={{
+          requestId: "perm_daemon_1",
+          acpRequestId: 1,
+          sessionId: "sess-1",
+          acpSessionId: "acp-1",
+          toolCallId: "tc_1",
+          title: "run_command",
+          command: "bun -e \"console.log('server')\"",
+          isDaemon: true,
+          toolCall: {
+            toolCallId: "tc_1",
+            title: "run_command",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              CommandLine: "bun -e \"console.log('server')\"",
+              IsDaemon: true,
+            },
+          },
+          options: [
+            { optionId: "opt_allow", name: "Allow once", kind: "allow_once" },
+            { optionId: "opt_session", name: "Allow for session", kind: "allow_always" },
+            { optionId: "opt_deny", name: "Deny", kind: "reject_once" },
+          ],
+          expiresAt: "",
+          rawParams: null,
+        }}
+        onRespond={() => true}
+      />
+    );
+
+    expect(html).toContain('data-testid="permission-card"');
+    expect(html).toContain('data-request-id="perm_daemon_1"');
+    expect(html).toContain('data-testid="permission-daemon-badge"');
+    expect(html).toContain("Daemon");
+    expect(html).toContain("bun -e");
+    expect(html).toContain('data-testid="perm-btn-opt_allow"');
+    expect(html).toContain(">Allow<");
+    expect(html).toContain('data-testid="perm-btn-opt_session"');
+    expect(html).toContain(">Allow for Session<");
+    expect(html).toContain('data-testid="perm-btn-opt_deny"');
+    expect(html).toContain(">Deny<");
+  });
+
+  test("renders fallback Deny button even when ACP options are missing or malformed", () => {
+    const html = renderToStaticMarkup(
+      <PermissionApprovalCard
+        req={{
+          requestId: "perm_empty_opts",
+          acpRequestId: 2,
+          sessionId: "sess-1",
+          acpSessionId: "acp-1",
+          toolCall: {
+            title: "run_command",
+            rawInput: { CommandLine: "bun -e '1'", IsDaemon: true },
+          },
+          options: [],
+          expiresAt: "",
+          rawParams: null,
+        }}
+        onRespond={() => true}
+      />
+    );
+
+    expect(html).toContain('data-testid="perm-btn-cancelled"');
+    expect(html).toContain(">Deny<");
+    expect(html).toContain("bun -e");
+  });
+
+  test("renders fallback Re-sync and Cancel controls when awaiting_approval has no card", () => {
+    const html = renderToStaticMarkup(
+      <PermissionResyncBar syncing={false} onResync={() => {}} onCancel={() => {}} />
+    );
+
+    expect(html).toContain('data-testid="permission-resync-dock"');
+    expect(html).toContain('data-testid="perm-resync-btn"');
+    expect(html).toContain('data-testid="perm-fallback-cancel-btn"');
+    expect(html).toContain("Re-sync");
+    expect(html).toContain("Cancel");
+  });
+});

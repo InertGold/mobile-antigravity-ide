@@ -14,6 +14,7 @@ import {
   fetchProjects,
   fetchSessionEvents,
   fetchSessions,
+  fetchSessionState,
   fetchUsage,
   gitBranch,
   gitCommit,
@@ -41,6 +42,7 @@ import {
   setStoredActiveProjectId,
   setStoredActiveSessionId,
 } from "../lib/cache.ts";
+import { normalizePermissionRequest } from "../lib/events.ts";
 import type {
   BridgeEvent,
   CodeContextChip,
@@ -48,6 +50,7 @@ import type {
   FileEntry,
   GitStatusResponse,
   ManagedProcessInfo,
+  PermissionRequestPayload,
   ProjectRecord,
   SessionRecord,
   SessionStatus,
@@ -120,6 +123,10 @@ interface IdeState {
   setCodeContext: (chip: CodeContextChip | null) => void;
   attachContextAndOpenChat: (chip: CodeContextChip) => void;
   pendingCountOverride: number;
+  serverPendingPermissions: PermissionRequestPayload[];
+  serverPendingAuthoritative: boolean;
+  permissionSyncInFlight: boolean;
+  syncSessionState: (sessionId?: string) => Promise<void>;
 
   // Files & Editor
   files: FileEntry[];
@@ -163,7 +170,7 @@ interface IdeState {
   startNewSession: (projectId?: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
   sendPrompt: () => Promise<void>;
-  sendPermissionResponse: (requestId: string, optionId: string) => void;
+  sendPermissionResponse: (requestId: string, optionId: string) => boolean;
   cancelTurn: () => void;
   disconnectWs: () => void;
 }
@@ -302,9 +309,28 @@ function connectWsForSession(
           if (prev.activeSessionId !== frame.session_id) return {};
           const merged = mergeEventsDedup(prev.events, prev.eventIdSet, [incoming]);
           let nextStatus = prev.sessionStatus;
+          let nextPending = prev.serverPendingPermissions;
           if (frame.type === "session_status") {
             const p = frame.payload as { status?: SessionStatus } | null;
             if (p?.status) nextStatus = p.status;
+          } else if (frame.type === "session/request_permission") {
+            const parsed = normalizePermissionRequest(frame.payload, frame.session_id);
+            if (parsed) {
+              nextPending = [
+                ...prev.serverPendingPermissions.filter((x) => x.requestId !== parsed.requestId),
+                parsed,
+              ];
+              nextStatus = "awaiting_approval";
+            }
+          } else if (frame.type === "permission_resolved") {
+            const p = frame.payload as { requestId?: string } | null;
+            if (p?.requestId) {
+              nextPending = prev.serverPendingPermissions.filter(
+                (x) => x.requestId !== p.requestId
+              );
+            }
+          } else if (frame.type === "turn_complete" || frame.type === "turn_error") {
+            nextPending = [];
           }
           const nextLast = Math.max(prev.lastEventId, merged.maxId);
           void setLastEventId(frame.session_id, nextLast);
@@ -316,6 +342,8 @@ function connectWsForSession(
             eventIdSet: merged.eventIdSet,
             lastEventId: nextLast,
             sessionStatus: nextStatus,
+            serverPendingPermissions: nextPending,
+            pendingCountOverride: nextPending.length,
           };
         });
 
@@ -354,6 +382,13 @@ function connectWsForSession(
           }
         }
       } else if (frame.kind === "replay_complete") {
+        const replayedPending = Array.isArray(frame.pendingPermissions)
+          ? frame.pendingPermissions
+              .map((raw) => normalizePermissionRequest(raw, frame.sessionId))
+              .filter((x): x is PermissionRequestPayload => x !== null)
+          : [];
+        const needsResync =
+          frame.status === "awaiting_approval" && replayedPending.length === 0;
         set((prev) => {
           if (prev.activeSessionId !== frame.sessionId) return {};
           const nextLast = Math.max(prev.lastEventId, frame.latestEventId);
@@ -362,9 +397,14 @@ function connectWsForSession(
           return {
             sessionStatus: frame.status,
             lastEventId: nextLast,
-            pendingCountOverride: frame.pendingPermissionRequestIds.length,
+            serverPendingPermissions: replayedPending,
+            serverPendingAuthoritative: Array.isArray(frame.pendingPermissions),
+            pendingCountOverride: replayedPending.length || frame.pendingPermissionRequestIds.length,
           };
         });
+        if (needsResync) {
+          void get().syncSessionState(frame.sessionId);
+        }
       } else if (frame.kind === "error") {
         get().showToast("err", frame.message);
       }
@@ -500,6 +540,55 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       activeTab: "chat",
     }),
   pendingCountOverride: 0,
+  serverPendingPermissions: [],
+  serverPendingAuthoritative: false,
+  permissionSyncInFlight: false,
+  syncSessionState: async (sessionIdOverride) => {
+    const sessionId = sessionIdOverride ?? get().activeSessionId;
+    if (!sessionId || get().permissionSyncInFlight) return;
+    set({ permissionSyncInFlight: true });
+    try {
+      const snapshot = await fetchSessionState(sessionId);
+      if (get().activeSessionId !== sessionId) return;
+
+      const normalizedPending = Array.isArray(snapshot.pendingPermissions)
+        ? snapshot.pendingPermissions
+            .map((raw) => normalizePermissionRequest(raw, sessionId))
+            .filter((x): x is PermissionRequestPayload => x !== null)
+        : [];
+
+      const currentLast = get().lastEventId;
+      let mergedEvents = get().events;
+      let mergedSet = get().eventIdSet;
+      let nextLast = Math.max(currentLast, snapshot.latestEventId);
+
+      if (snapshot.latestEventId > currentLast) {
+        const page = await fetchSessionEvents(sessionId, currentLast, 500).catch(() => null);
+        if (page && get().activeSessionId === sessionId && page.events.length > 0) {
+          const merged = mergeEventsDedup(mergedEvents, mergedSet, page.events);
+          mergedEvents = merged.events;
+          mergedSet = merged.eventIdSet;
+          nextLast = Math.max(nextLast, merged.maxId);
+        }
+      }
+
+      syncKeepaliveTimer(snapshot.status);
+      void setLastEventId(sessionId, nextLast);
+      set({
+        events: mergedEvents,
+        eventIdSet: mergedSet,
+        lastEventId: nextLast,
+        sessionStatus: snapshot.status,
+        serverPendingPermissions: normalizedPending,
+        serverPendingAuthoritative: true,
+        pendingCountOverride: normalizedPending.length,
+      });
+    } catch {
+      // Leave current state intact on transient sync failure
+    } finally {
+      set({ permissionSyncInFlight: false });
+    }
+  },
 
   files: [],
   filesLoading: false,
@@ -588,6 +677,9 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       eventIdSet: {},
       lastEventId: 0,
       sessionStatus: "idle",
+      serverPendingPermissions: [],
+      serverPendingAuthoritative: false,
+      pendingCountOverride: 0,
       resolvedDiffKeys: {},
       wsState: get().bridgeReachable ? "ready" : "offline",
       activeFilePath: null,
@@ -1028,6 +1120,9 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         eventIdSet: {},
         lastEventId: 0,
         sessionStatus: session.status,
+        serverPendingPermissions: [],
+        serverPendingAuthoritative: true,
+        pendingCountOverride: 0,
         sessionBusy: false,
       }));
       connectWsForSession(session.id, get, set);
@@ -1049,13 +1144,17 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       events: [],
       eventIdSet: {},
       lastEventId: 0,
+      serverPendingPermissions: [],
+      serverPendingAuthoritative: false,
+      pendingCountOverride: 0,
       resolvedDiffKeys: {},
       wsState: "reconnecting",
       sessionBusy: true,
     });
 
     try {
-      // Hydrate persisted SQLite history across pages
+      // Hydrate persisted SQLite history across pages plus authoritative pending permissions
+      const statePromise = fetchSessionState(sessionId).catch(() => null);
       let after = 0;
       let allEvents: BridgeEvent[] = [];
       let hasMore = true;
@@ -1070,13 +1169,26 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         if (page.events.length === 0) break;
       }
 
+      const snapshot = await statePromise;
+      if (get().activeSessionId !== sessionId) return;
+      const snapshotPending = Array.isArray(snapshot?.pendingPermissions)
+        ? snapshot.pendingPermissions
+            .map((raw) => normalizePermissionRequest(raw, sessionId))
+            .filter((x): x is PermissionRequestPayload => x !== null)
+        : [];
+
       const merged = mergeEventsDedup([], {}, allEvents);
       const sessionMeta = get().sessions.find((s) => s.id === sessionId);
+      const resolvedStatus = snapshot?.status ?? sessionMeta?.status ?? "idle";
+      syncKeepaliveTimer(resolvedStatus);
       set({
         events: merged.events,
         eventIdSet: merged.eventIdSet,
         lastEventId: merged.maxId,
-        sessionStatus: sessionMeta?.status ?? "idle",
+        sessionStatus: resolvedStatus,
+        serverPendingPermissions: snapshotPending,
+        serverPendingAuthoritative: Boolean(snapshot && Array.isArray(snapshot.pendingPermissions)),
+        pendingCountOverride: snapshotPending.length,
         sessionBusy: false,
       });
       void setLastEventId(sessionId, merged.maxId);
@@ -1149,19 +1261,34 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   sendPermissionResponse: (requestId, optionId) => {
     if (!wsInstance || wsInstance.readyState !== WebSocket.OPEN) {
       get().showToast("err", "Connection lost. Reconnecting before approving...");
-      return;
+      const sessionId = get().activeSessionId;
+      if (sessionId) {
+        connectWsForSession(sessionId, get, set);
+        void get().syncSessionState(sessionId);
+      }
+      return false;
     }
-    wsInstance.send(
-      JSON.stringify({
-        type: "permission_response",
-        requestId,
-        optionId,
-      })
-    );
+    try {
+      wsInstance.send(
+        JSON.stringify({
+          type: "permission_response",
+          requestId,
+          optionId,
+        })
+      );
+      return true;
+    } catch {
+      get().showToast("err", "Failed to send approval. Please retry.");
+      return false;
+    }
   },
 
   cancelTurn: () => {
-    if (!wsInstance || wsInstance.readyState !== WebSocket.OPEN) return;
+    if (!wsInstance || wsInstance.readyState !== WebSocket.OPEN) {
+      get().showToast("err", "Connection lost. Syncing session state...");
+      void get().syncSessionState();
+      return;
+    }
     wsInstance.send(JSON.stringify({ type: "cancel" }));
   },
 

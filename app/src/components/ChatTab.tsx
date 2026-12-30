@@ -8,6 +8,7 @@ import {
   Code2,
   FileText,
   MessageSquarePlus,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -17,9 +18,15 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { deriveSessionView, type ToolCallItem } from "../lib/events.ts";
+import {
+  classifyPermissionActions,
+  deriveSessionView,
+  mergePendingPermissions,
+  type PermissionActionButton,
+  type ToolCallItem,
+} from "../lib/events.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
-import type { CheckpointRecord, PermissionOption, PermissionRequestPayload } from "../types.ts";
+import type { CheckpointRecord, PermissionRequestPayload } from "../types.ts";
 import { RewindSheet } from "./RewindSheet.tsx";
 import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
 
@@ -33,11 +40,21 @@ function optionStyle(kind: string): string {
   return "bg-elevated text-ink border border-line-strong font-medium hover:bg-hover";
 }
 
-function formatPermissionInput(toolCall: PermissionRequestPayload["toolCall"]): string {
+function formatPermissionInput(req: PermissionRequestPayload): string {
+  if (typeof req.command === "string" && req.command.trim()) {
+    return req.command.trim();
+  }
+  const toolCall = req.toolCall;
   if (!toolCall) return "Agent requested permission to proceed.";
   const raw = toolCall.rawInput;
-  if (raw && typeof raw.CommandLine === "string") {
-    return raw.CommandLine;
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (raw && typeof raw === "object") {
+    const cmd =
+      (typeof raw.CommandLine === "string" && raw.CommandLine.trim()) ||
+      (typeof raw.command === "string" && raw.command.trim()) ||
+      (typeof raw.Command === "string" && raw.Command.trim()) ||
+      (typeof raw.cmd === "string" && raw.cmd.trim());
+    if (cmd) return cmd;
   }
   if (toolCall.title) return toolCall.title;
   if (raw) {
@@ -67,6 +84,10 @@ export function ChatTab() {
   const sendPrompt = useIdeStore((s) => s.sendPrompt);
   const sendPermissionResponse = useIdeStore((s) => s.sendPermissionResponse);
   const cancelTurn = useIdeStore((s) => s.cancelTurn);
+  const serverPendingPermissions = useIdeStore((s) => s.serverPendingPermissions);
+  const serverPendingAuthoritative = useIdeStore((s) => s.serverPendingAuthoritative);
+  const permissionSyncInFlight = useIdeStore((s) => s.permissionSyncInFlight);
+  const syncSessionState = useIdeStore((s) => s.syncSessionState);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
   const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
   const openFile = useIdeStore((s) => s.openFile);
@@ -81,13 +102,45 @@ export function ChatTab() {
   const [rewindTarget, setRewindTarget] = useState<CheckpointRecord | null>(null);
 
   const view = useMemo(() => deriveSessionView(events), [events]);
-  const isRunning = sessionStatus === "running" || sessionStatus === "awaiting_approval";
+  const pendingPermissions = useMemo(
+    () =>
+      mergePendingPermissions(
+        serverPendingAuthoritative ? [] : view.pendingPermissions,
+        serverPendingPermissions,
+        view.resolvedPermissionIds
+      ),
+    [
+      serverPendingAuthoritative,
+      view.pendingPermissions,
+      serverPendingPermissions,
+      view.resolvedPermissionIds,
+    ]
+  );
+  const isApprovalMismatch =
+    sessionStatus === "awaiting_approval" && pendingPermissions.length === 0;
+  const isRunning =
+    sessionStatus === "running" ||
+    sessionStatus === "awaiting_approval" ||
+    pendingPermissions.length > 0;
+
+  // Auto-heal any state mismatch where sessionStatus says awaiting_approval with no visible card
+  const autoSyncAttemptedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isApprovalMismatch || !activeSessionId) {
+      autoSyncAttemptedRef.current = null;
+      return;
+    }
+    if (autoSyncAttemptedRef.current !== activeSessionId) {
+      autoSyncAttemptedRef.current = activeSessionId;
+      void syncSessionState(activeSessionId);
+    }
+  }, [isApprovalMismatch, activeSessionId, syncSessionState]);
 
   useEffect(() => {
     const el = feedRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [view.items.length, view.pendingPermissions.length]);
+  }, [view.items.length, pendingPermissions.length]);
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -131,14 +184,14 @@ export function ChatTab() {
               {activeProjectId ? "Ready for new chat" : "Select a project"}
             </span>
           )}
-          {sessionStatus === "running" && (
+          {sessionStatus === "running" && pendingPermissions.length === 0 && (
             <span className="text-[10.5px] text-accent font-medium shrink-0 animate-pulse">
               Working…
             </span>
           )}
-          {sessionStatus === "awaiting_approval" && (
+          {(pendingPermissions.length > 0 || sessionStatus === "awaiting_approval") && (
             <span className="text-[10.5px] text-warn font-medium shrink-0">
-              Approval needed
+              {pendingPermissions.length > 0 ? "Approval needed" : "Syncing approval…"}
             </span>
           )}
         </div>
@@ -181,7 +234,7 @@ export function ChatTab() {
             actionLabel="New Project"
             onAction={() => setProjectModalOpen(true)}
           />
-        ) : view.items.length === 0 && view.pendingPermissions.length === 0 ? (
+        ) : view.items.length === 0 && pendingPermissions.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 py-10">
             <div className="w-11 h-11 rounded-2xl bg-elevated border border-line flex items-center justify-center mb-3">
               <Sparkles className="w-5 h-5 text-accent" />
@@ -302,13 +355,13 @@ export function ChatTab() {
         )}
       </div>
 
-      {/* Sticky Permission Approval Cards */}
-      {view.pendingPermissions.length > 0 && (
+      {/* Sticky Permission Approval Bar pinned directly above Chat input bar */}
+      {pendingPermissions.length > 0 && (
         <div
-          className="shrink-0 px-3 py-2 bg-surface border-t border-warn/40 space-y-2"
+          className="shrink-0 max-h-[42dvh] overflow-y-auto px-3 py-2 bg-surface border-t border-warn/50 space-y-2 z-20"
           data-testid="permission-card-dock"
         >
-          {view.pendingPermissions.map((req) => (
+          {pendingPermissions.map((req) => (
             <PermissionApprovalCard
               key={req.requestId}
               req={req}
@@ -316,6 +369,15 @@ export function ChatTab() {
             />
           ))}
         </div>
+      )}
+
+      {/* Fallback Recovery Bar: never leave "Approval needed" without tappable controls */}
+      {isApprovalMismatch && (
+        <PermissionResyncBar
+          syncing={permissionSyncInFlight}
+          onResync={() => void syncSessionState()}
+          onCancel={cancelTurn}
+        />
       )}
 
       {/* Bottom Composer */}
@@ -502,38 +564,104 @@ function ToolCallCard({ tool }: { tool: ToolCallItem }) {
   );
 }
 
-function PermissionApprovalCard({
+export function PermissionResyncBar({
+  syncing,
+  onResync,
+  onCancel,
+}: {
+  syncing: boolean;
+  onResync: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div
+      className="shrink-0 px-3 py-2 bg-surface border-t border-warn/50 z-20"
+      data-testid="permission-resync-dock"
+    >
+      <div className="rounded-xl bg-elevated border border-warn/50 p-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldAlert className="w-4 h-4 text-warn shrink-0" />
+          <span className="text-[12px] text-ink truncate">
+            Approval prompt pending sync
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={syncing}
+            data-testid="perm-resync-btn"
+            onClick={onResync}
+            className="h-8 px-2.5 rounded-lg bg-accent/15 border border-accent/40 text-accent text-[11.5px] font-medium flex items-center gap-1 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+            Re-sync
+          </button>
+          <button
+            type="button"
+            data-testid="perm-fallback-cancel-btn"
+            onClick={onCancel}
+            className="h-8 px-2.5 rounded-lg bg-err/15 border border-err/40 text-err text-[11.5px] font-medium"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PermissionApprovalCard({
   req,
   onRespond,
 }: {
   req: PermissionRequestPayload;
-  onRespond: (optionId: string) => void;
+  onRespond: (optionId: string) => boolean;
 }) {
   const [clicked, setClicked] = useState<string | null>(null);
+  const actions = useMemo(() => classifyPermissionActions(req.options), [req.options]);
+
+  // Safety reset so a lost frame can never freeze the buttons disabled
+  useEffect(() => {
+    if (!clicked) return;
+    const timer = window.setTimeout(() => setClicked(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [clicked]);
+
+  const title =
+    req.title || req.toolCall?.title || req.toolCall?.name || req.toolCall?.kind || "tool";
 
   return (
     <div
       data-testid="permission-card"
-      className="rounded-xl bg-elevated border border-warn/50 p-3 space-y-2.5 shadow-lg"
+      data-request-id={req.requestId}
+      className="rounded-xl bg-elevated border border-warn/50 p-2.5 space-y-2 shadow-lg"
     >
       <div className="flex items-start gap-2">
         <ShieldAlert className="w-4 h-4 text-warn shrink-0 mt-0.5" />
         <div className="min-w-0 flex-1">
-          <div className="text-[12.5px] font-semibold text-ink">
-            Approval required
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[12.5px] font-semibold text-ink">
+              Approval required
+            </span>
+            {req.isDaemon && (
+              <span
+                data-testid="permission-daemon-badge"
+                className="px-1.5 py-0.5 rounded bg-warn/20 border border-warn/40 text-warn text-[9.5px] font-mono font-bold uppercase leading-none"
+              >
+                Daemon
+              </span>
+            )}
           </div>
-          <div className="text-[11px] text-ink-muted truncate">
-            {req.toolCall?.name || req.toolCall?.kind || "tool"}
-          </div>
+          <div className="text-[11px] text-ink-muted truncate">{title}</div>
         </div>
       </div>
 
-      <pre className="p-2 rounded-lg bg-canvas border border-line text-[11.5px] font-mono text-ink overflow-x-auto max-h-24 m-0 whitespace-pre-wrap break-all">
-        {formatPermissionInput(req.toolCall)}
+      <pre className="p-2 rounded-lg bg-canvas border border-line text-[11px] font-mono text-ink overflow-x-auto max-h-20 m-0 whitespace-pre-wrap break-all">
+        {formatPermissionInput(req)}
       </pre>
 
-      <div className="flex items-center gap-2 flex-wrap">
-        {req.options.map((opt: PermissionOption) => (
+      <div className="flex items-center gap-1.5 flex-wrap">
+        {actions.map((opt: PermissionActionButton) => (
           <button
             key={opt.optionId}
             type="button"
@@ -542,11 +670,14 @@ function PermissionApprovalCard({
             data-option-kind={opt.kind}
             onClick={() => {
               setClicked(opt.optionId);
-              onRespond(opt.optionId);
+              const sent = onRespond(opt.optionId);
+              if (!sent) {
+                setClicked(null);
+              }
             }}
-            className={`flex-1 min-w-[96px] h-9 px-3 rounded-lg text-[12.5px] transition-all disabled:opacity-50 ${optionStyle(opt.kind)}`}
+            className={`flex-1 min-w-[82px] h-9 px-2.5 rounded-lg text-[12px] whitespace-nowrap transition-all disabled:opacity-50 ${optionStyle(opt.kind)}`}
           >
-            {clicked === opt.optionId ? `${opt.name}…` : opt.name}
+            {clicked === opt.optionId ? `${opt.label}…` : opt.label}
           </button>
         ))}
       </div>

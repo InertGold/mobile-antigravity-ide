@@ -7,7 +7,11 @@ import { DiffsPreviewTab } from "./components/DiffsPreviewTab.tsx";
 import { GitSheet } from "./components/GitSheet.tsx";
 import { NewProjectModal } from "./components/NewProjectModal.tsx";
 import { TopBar } from "./components/TopBar.tsx";
-import { deriveSessionView, normalizeToRelativePath } from "./lib/events.ts";
+import {
+  deriveSessionView,
+  mergePendingPermissions,
+  normalizeToRelativePath,
+} from "./lib/events.ts";
 import { useIdeStore } from "./store/useIdeStore.ts";
 import type { TabId } from "./types.ts";
 
@@ -39,6 +43,8 @@ export function App() {
   const bridgeReachable = useIdeStore((s) => s.bridgeReachable);
   const authenticated = useIdeStore((s) => s.authenticated);
   const events = useIdeStore((s) => s.events);
+  const serverPendingPermissions = useIdeStore((s) => s.serverPendingPermissions);
+  const serverPendingAuthoritative = useIdeStore((s) => s.serverPendingAuthoritative);
   const projects = useIdeStore((s) => s.projects);
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
   const gitStatus = useIdeStore((s) => s.gitStatus);
@@ -67,6 +73,11 @@ export function App() {
 
   const { pendingCount, diffCount } = useMemo(() => {
     const view = deriveSessionView(events);
+    const mergedPending = mergePendingPermissions(
+      serverPendingAuthoritative ? [] : view.pendingPermissions,
+      serverPendingPermissions,
+      view.resolvedPermissionIds
+    );
     const activeAcp = view.diffs.filter((d) => !resolvedDiffKeys[d.id]);
     const acpPaths = new Set(
       activeAcp.map((d) => normalizeToRelativePath(d.path, activeProject?.path ?? null))
@@ -80,10 +91,17 @@ export function App() {
           ).length
         : 0;
     return {
-      pendingCount: view.pendingPermissions.length,
+      pendingCount: mergedPending.length,
       diffCount: activeAcp.length + gitCount,
     };
-  }, [events, resolvedDiffKeys, activeProject, gitStatus]);
+  }, [
+    events,
+    serverPendingAuthoritative,
+    serverPendingPermissions,
+    resolvedDiffKeys,
+    activeProject,
+    gitStatus,
+  ]);
 
   const tabs: Array<{ id: TabId; label: string; icon: typeof MessageSquareText; badge?: number; dot?: "warn" }> = [
     {

@@ -55,6 +55,7 @@ import {
   type EventsPageResponse,
   type FileEntry,
   type HealthResponse,
+  type SessionStateResponse,
 } from "./types.ts";
 import type { WsHub } from "./ws/hub.ts";
 
@@ -1048,8 +1049,28 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
 
   app.get("/api/sessions", (c) => {
     const projectId = c.req.query("projectId");
-    const list = store.listSessions(projectId || undefined);
+    const list = store.listSessions(projectId || undefined).map((s) => ({
+      ...s,
+      status: sessions.getSessionStatus(s.id),
+    }));
     return c.json({ sessions: list });
+  });
+
+  app.get("/api/sessions/:id", (c) => {
+    const sessionId = c.req.param("id");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    const status = sessions.getSessionStatus(sessionId);
+    const pendingPermissions = sessions.getPendingPermissions(sessionId);
+    const body: SessionStateResponse = {
+      session: { ...session, status },
+      status,
+      latestEventId: store.getLatestEventId(sessionId),
+      pendingPermissions,
+    };
+    return c.json(body);
   });
 
   app.post("/api/sessions", async (c) => {
@@ -1617,12 +1638,15 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     return upgradeWebSocket(c, {
       onOpen(_evt, ws) {
         // Strictly synchronous replay-then-subscribe (zero gaps, zero duplicates)
+        // Includes full unresolved permission payloads so reconnects/tab switches never lose prompts.
+        const pendingPermissions = sessions.getPendingPermissions(sessionId);
         hub.replayAndSubscribe(
           sessionId,
           ws,
           lastEventId,
           sessions.getSessionStatus(sessionId),
-          sessions.getPendingPermissionIds(sessionId)
+          pendingPermissions.map((p) => p.requestId),
+          pendingPermissions
         );
       },
       onMessage(evt, ws) {

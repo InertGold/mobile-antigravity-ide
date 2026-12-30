@@ -26,6 +26,7 @@ import type {
   RuleFileRecord,
   SessionRecord,
   SessionRewoundPayload,
+  SessionStateResponse,
   SkillFileRecord,
   UsageResponse,
 } from "../types.ts";
@@ -481,6 +482,14 @@ export async function createOrResumeSession(input: {
     body: JSON.stringify(input),
   });
   return res.session;
+}
+
+export async function fetchSessionState(
+  sessionId: string
+): Promise<SessionStateResponse> {
+  return requestJson<SessionStateResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`
+  );
 }
 
 export async function fetchSessionEvents(

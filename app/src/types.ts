@@ -126,13 +126,17 @@ export interface PermissionRequestPayload {
   acpRequestId: string | number | null;
   sessionId: string;
   acpSessionId: string;
+  toolCallId?: string | null;
+  title?: string | null;
+  command?: string | null;
+  isDaemon?: boolean;
   toolCall: {
     toolCallId?: string;
     kind?: string;
     status?: string;
     title?: string;
     name?: string;
-    rawInput?: Record<string, unknown>;
+    rawInput?: Record<string, unknown> | string;
   } | null;
   options: PermissionOption[];
   _meta?: Record<string, unknown> | null;
@@ -165,6 +169,14 @@ export interface WsReplayCompleteFrame {
   replayedCount: number;
   status: SessionStatus;
   pendingPermissionRequestIds: string[];
+  pendingPermissions?: PermissionRequestPayload[];
+}
+
+export interface SessionStateResponse {
+  session: SessionRecord;
+  status: SessionStatus;
+  latestEventId: number;
+  pendingPermissions: PermissionRequestPayload[];
 }
 
 export interface WsErrorFrame {

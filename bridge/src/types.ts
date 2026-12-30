@@ -560,6 +560,14 @@ export interface WsReplayCompleteFrame {
   replayedCount: number;
   status: SessionStatus;
   pendingPermissionRequestIds: string[];
+  pendingPermissions: PermissionRequestPayload[];
+}
+
+export interface SessionStateResponse {
+  session: SessionRecord;
+  status: SessionStatus;
+  latestEventId: number;
+  pendingPermissions: PermissionRequestPayload[];
 }
 
 export interface WsErrorFrame {
@@ -584,6 +592,10 @@ export interface PermissionRequestPayload {
   acpRequestId: string | number | null;
   sessionId: string;
   acpSessionId: string;
+  toolCallId?: string | null;
+  title?: string | null;
+  command?: string | null;
+  isDaemon?: boolean;
   toolCall: unknown;
   options: Array<{
     optionId: string;

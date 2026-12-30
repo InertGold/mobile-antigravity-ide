@@ -16,8 +16,14 @@ import type { WsHub } from "../ws/hub.ts";
 
 interface PendingPermissionEntry {
   requestId: string;
+  sessionId: string;
   acpRequestId: string | number | null;
-  options: acp.PermissionOption[];
+  toolCallId: string | null;
+  title: string | null;
+  command: string | null;
+  isDaemon: boolean;
+  options: PermissionRequestPayload["options"];
+  payload: PermissionRequestPayload;
   settled: boolean;
   timer: Timer;
   cleanupAbort: () => void;
@@ -41,6 +47,7 @@ interface ManagedSession {
   promptCount: number;
   consecutiveErrors: number;
   circuitOpenUntilMs: number;
+  lastToolCalls: Map<string, Record<string, unknown>>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
   resolveShutdown: () => void;
   connectionPromise: Promise<void>;
@@ -88,6 +95,130 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 function normalizeAcpRequestId(id: acp.JsonRpcId | undefined): string | number | null {
   if (typeof id === "string" || typeof id === "number") return id;
   return null;
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function normalizePermissionOptionKind(rawKind: unknown, name: string, optionId: string): string {
+  const k = typeof rawKind === "string" ? rawKind.trim().toLowerCase() : "";
+  if (k === "allow_once" || k === "allow_always" || k === "reject_once" || k === "reject_always") {
+    return k;
+  }
+  if (k === "allow" || k === "approve" || k === "approve_once" || k === "yes") return "allow_once";
+  if (k === "allow_session" || k === "always_allow" || k === "approve_always") return "allow_always";
+  if (k === "deny" || k === "reject" || k === "cancel" || k === "no") return "reject_once";
+  if (k === "deny_always" || k === "never") return "reject_always";
+
+  const hint = `${name} ${optionId}`.toLowerCase();
+  if (hint.includes("always") || hint.includes("session")) return hint.includes("deny") || hint.includes("reject") ? "reject_always" : "allow_always";
+  if (hint.includes("deny") || hint.includes("reject") || hint.includes("cancel") || hint.includes("decline")) return "reject_once";
+  if (hint.includes("allow") || hint.includes("approve") || hint.includes("accept") || hint.includes("run")) return "allow_once";
+  return k || "other";
+}
+
+function normalizePermissionOptions(rawOptions: unknown): PermissionRequestPayload["options"] {
+  if (!Array.isArray(rawOptions)) return [];
+  const normalized: PermissionRequestPayload["options"] = [];
+  for (const item of rawOptions) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const optionId =
+      (typeof rec.optionId === "string" && rec.optionId.trim()) ||
+      (typeof rec.id === "string" && rec.id.trim()) ||
+      "";
+    if (!optionId) continue;
+    const name =
+      (typeof rec.name === "string" && rec.name.trim()) ||
+      (typeof rec.label === "string" && rec.label.trim()) ||
+      (typeof rec.title === "string" && rec.title.trim()) ||
+      optionId;
+    const kind = normalizePermissionOptionKind(rec.kind ?? rec.action, name, optionId);
+    normalized.push({
+      optionId,
+      name,
+      kind,
+      _meta: asRecord(rec._meta) ?? null,
+    });
+  }
+  return normalized;
+}
+
+function extractPermissionToolSummary(
+  rawToolCall: unknown,
+  cachedToolCall?: Record<string, unknown> | null
+): {
+  toolCallId: string | null;
+  title: string | null;
+  command: string | null;
+  isDaemon: boolean;
+  mergedToolCall: Record<string, unknown> | null;
+} {
+  const incoming = asRecord(rawToolCall);
+  const incomingRawInput = asRecord(incoming?.rawInput);
+  const cachedRawInput = asRecord(cachedToolCall?.rawInput);
+  const mergedRawInput =
+    cachedRawInput || incomingRawInput
+      ? { ...(cachedRawInput ?? {}), ...(incomingRawInput ?? {}) }
+      : undefined;
+
+  const mergedToolCall: Record<string, unknown> | null =
+    incoming || cachedToolCall
+      ? {
+          ...(cachedToolCall ?? {}),
+          ...(incoming ?? {}),
+          ...(mergedRawInput ? { rawInput: mergedRawInput } : {}),
+        }
+      : null;
+
+  const toolCallId =
+    (typeof incoming?.toolCallId === "string" && incoming.toolCallId) ||
+    (typeof incoming?.id === "string" && incoming.id) ||
+    (typeof cachedToolCall?.toolCallId === "string" && cachedToolCall.toolCallId) ||
+    null;
+
+  const title =
+    (typeof mergedToolCall?.title === "string" && mergedToolCall.title.trim()) ||
+    (typeof mergedToolCall?.name === "string" && mergedToolCall.name.trim()) ||
+    (typeof mergedToolCall?.kind === "string" && mergedToolCall.kind.trim()) ||
+    null;
+
+  const command =
+    (typeof mergedRawInput?.CommandLine === "string" && mergedRawInput.CommandLine.trim()) ||
+    (typeof mergedRawInput?.command === "string" && mergedRawInput.command.trim()) ||
+    (typeof mergedRawInput?.Command === "string" && mergedRawInput.Command.trim()) ||
+    (typeof mergedRawInput?.cmd === "string" && mergedRawInput.cmd.trim()) ||
+    (typeof incoming?.rawInput === "string" && incoming.rawInput.trim()) ||
+    (typeof cachedToolCall?.rawInput === "string" && cachedToolCall.rawInput.trim()) ||
+    null;
+
+  const isDaemon =
+    mergedRawInput?.IsDaemon === true ||
+    mergedRawInput?.isDaemon === true ||
+    mergedRawInput?.daemon === true;
+
+  return { toolCallId, title, command, isDaemon, mergedToolCall };
+}
+
+function safeCloneForEvent(value: unknown): unknown {
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return null;
+  }
 }
 
 function spawnAgyAcp(agyBin: string, cwd: string): SpawnedStream {
@@ -187,8 +318,30 @@ export class AcpSessionManager {
     });
   }
 
+  private deriveStatusForManaged(managed: ManagedSession): SessionStatus {
+    if (managed.pendingPermissions.size > 0) return "awaiting_approval";
+    if (managed.activeTurn) return "running";
+    if (managed.status === "error") return "error";
+    return "idle";
+  }
+
+  private syncManagedStatus(sessionId: string, managed: ManagedSession, reason?: string): void {
+    const nextStatus = this.deriveStatusForManaged(managed);
+    this.setSessionStatus(sessionId, nextStatus, reason);
+  }
+
   getSessionStatus(sessionId: string): SessionStatus {
-    return this.managed.get(sessionId)?.status ?? this.store.getSessionById(sessionId)?.status ?? "idle";
+    const managed = this.managed.get(sessionId);
+    if (managed && !managed.closing) {
+      return this.deriveStatusForManaged(managed);
+    }
+    const stored = this.store.getSessionById(sessionId)?.status ?? "idle";
+    // Heal stale awaiting_approval / running rows when no live session or pending permission exists
+    if (stored === "awaiting_approval" || stored === "running") {
+      this.store.updateSessionStatus(sessionId, "idle");
+      return "idle";
+    }
+    return stored;
   }
 
   isTurnRunning(sessionId: string): boolean {
@@ -203,7 +356,17 @@ export class AcpSessionManager {
   getPendingPermissionIds(sessionId: string): string[] {
     const active = this.managed.get(sessionId);
     if (!active) return [];
-    return Array.from(active.pendingPermissions.keys());
+    return Array.from(active.pendingPermissions.values())
+      .filter((e) => !e.settled)
+      .map((e) => e.requestId);
+  }
+
+  getPendingPermissions(sessionId: string): PermissionRequestPayload[] {
+    const active = this.managed.get(sessionId);
+    if (!active) return [];
+    return Array.from(active.pendingPermissions.values())
+      .filter((e) => !e.settled)
+      .map((e) => e.payload);
   }
 
   getStats(): { activeSessions: number; runningTurns: number; childRssBytes: number } {
@@ -294,6 +457,25 @@ export class AcpSessionManager {
         if (updateType === "session_info_update" && typeof params.update.title === "string") {
           this.store.updateSessionTitle(sessionId, params.update.title);
         }
+        const managed = managedRef;
+        if (managed && (updateType === "tool_call" || updateType === "tool_call_update")) {
+          const upd = asRecord(params.update);
+          const tcId = typeof upd?.toolCallId === "string" ? upd.toolCallId : null;
+          if (upd && tcId) {
+            const prev = managed.lastToolCalls.get(tcId) ?? {};
+            const prevRaw = asRecord(prev.rawInput);
+            const nextRaw = asRecord(upd.rawInput);
+            managed.lastToolCalls.set(tcId, {
+              ...prev,
+              ...upd,
+              ...(prevRaw || nextRaw ? { rawInput: { ...(prevRaw ?? {}), ...(nextRaw ?? {}) } } : {}),
+            });
+            if (managed.lastToolCalls.size > 50) {
+              const oldest = managed.lastToolCalls.keys().next().value;
+              if (oldest) managed.lastToolCalls.delete(oldest);
+            }
+          }
+        }
         // Synchronous SQLite insert happens BEFORE broadcast to connected WS clients
         this.persistAndBroadcast(sessionId, updateType, params);
       })
@@ -308,11 +490,46 @@ export class AcpSessionManager {
         const uniqueRequestId = `perm_${sessionId.slice(0, 8)}_${this.permissionSeq}`;
         const expiresAt = new Date(Date.now() + this.config.permissionTimeoutMs).toISOString();
 
+        const rawParamsRec = asRecord(params);
+        const rawToolCall = rawParamsRec?.toolCall ?? rawParamsRec?.tool_call ?? null;
+        const incomingToolRec = asRecord(rawToolCall);
+        const lookupToolId =
+          (typeof incomingToolRec?.toolCallId === "string" && incomingToolRec.toolCallId) ||
+          (typeof incomingToolRec?.id === "string" && incomingToolRec.id) ||
+          null;
+        const cachedToolCall = lookupToolId ? managed.lastToolCalls.get(lookupToolId) ?? null : null;
+        const summary = extractPermissionToolSummary(rawToolCall, cachedToolCall);
+        const normalizedOptions = normalizePermissionOptions(
+          rawParamsRec?.options ?? params?.options
+        );
+
+        const payload: PermissionRequestPayload = {
+          requestId: uniqueRequestId,
+          acpRequestId,
+          sessionId,
+          acpSessionId: typeof params?.sessionId === "string" ? params.sessionId : managed.acpSessionId,
+          toolCallId: summary.toolCallId,
+          title: summary.title,
+          command: summary.command,
+          isDaemon: summary.isDaemon,
+          toolCall: safeCloneForEvent(summary.mergedToolCall ?? rawToolCall),
+          options: normalizedOptions,
+          _meta: asRecord(rawParamsRec?._meta) ?? null,
+          expiresAt,
+          rawParams: safeCloneForEvent(params),
+        };
+
         return new Promise<acp.RequestPermissionResponse>((resolvePromise) => {
           const entry: PendingPermissionEntry = {
             requestId: uniqueRequestId,
+            sessionId,
             acpRequestId,
-            options: params.options,
+            toolCallId: summary.toolCallId,
+            title: summary.title,
+            command: summary.command,
+            isDaemon: summary.isDaemon,
+            options: normalizedOptions,
+            payload,
             settled: false,
             timer: undefined as unknown as Timer,
             cleanupAbort: () => undefined,
@@ -332,8 +549,8 @@ export class AcpSessionManager {
               };
               this.persistAndBroadcast(sessionId, "permission_resolved", resolvedPayload);
 
-              if (!managed.closing && managed.pendingPermissions.size === 0 && managed.activeTurn) {
-                this.setSessionStatus(sessionId, "running");
+              if (!managed.closing) {
+                this.syncManagedStatus(sessionId, managed);
               }
 
               resolvePromise({ outcome });
@@ -354,27 +571,11 @@ export class AcpSessionManager {
           signal.addEventListener("abort", onAbort, { once: true });
           entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
 
+          // Record and persist permission payload BEFORE broadcasting awaiting_approval
+          // so no client can ever see "Approval needed" without the full payload.
           managed.pendingPermissions.set(uniqueRequestId, entry);
-          this.setSessionStatus(sessionId, "awaiting_approval");
-
-          const payload: PermissionRequestPayload = {
-            requestId: uniqueRequestId,
-            acpRequestId,
-            sessionId,
-            acpSessionId: params.sessionId,
-            toolCall: params.toolCall,
-            options: params.options.map((opt) => ({
-              optionId: opt.optionId,
-              name: opt.name,
-              kind: opt.kind,
-              _meta: opt._meta ?? null,
-            })),
-            _meta: params._meta ?? null,
-            expiresAt,
-            rawParams: params,
-          };
-          // Persist BEFORE broadcasting so reconnects always see pending approvals
           this.persistAndBroadcast(sessionId, "session/request_permission", payload);
+          this.syncManagedStatus(sessionId, managed);
         });
       })
       .onRequest("*", ({ method }) => {
@@ -447,6 +648,7 @@ export class AcpSessionManager {
             promptCount: 0,
             consecutiveErrors: 0,
             circuitOpenUntilMs: 0,
+            lastToolCalls: new Map(),
             pendingPermissions: new Map(),
             resolveShutdown,
             connectionPromise: Promise.resolve(),
@@ -599,6 +801,7 @@ export class AcpSessionManager {
         managed.consecutiveErrors = 0;
         managed.circuitOpenUntilMs = 0;
         managed.activeTurn = false;
+        this.cancelAllPendingPermissions(managed, "cancel");
 
         const resultWithUsage = result as acp.PromptResponse & { usage?: unknown };
         this.persistAndBroadcast(sessionId, "turn_complete", {
@@ -606,7 +809,7 @@ export class AcpSessionManager {
           usage: resultWithUsage.usage ?? null,
           durationMs: Date.now() - startedAt,
         });
-        this.setSessionStatus(sessionId, "idle");
+        this.syncManagedStatus(sessionId, managed);
       } catch (err) {
         this.cancelAllPendingPermissions(managed, "cancel");
         managed.activeTurn = false;
@@ -670,7 +873,13 @@ export class AcpSessionManager {
 
   async cancelTurn(sessionId: string): Promise<void> {
     const managed = this.managed.get(sessionId);
-    if (!managed) return;
+    if (!managed) {
+      const stored = this.store.getSessionById(sessionId);
+      if (stored && (stored.status === "awaiting_approval" || stored.status === "running")) {
+        this.setSessionStatus(sessionId, "idle", "cancelled");
+      }
+      return;
+    }
 
     this.cancelAllPendingPermissions(managed, "cancel");
     if (managed.activeTurn) {
@@ -681,6 +890,8 @@ export class AcpSessionManager {
       } catch {
         // Agent may already be finishing or disconnected
       }
+    } else if (!managed.closing) {
+      this.syncManagedStatus(sessionId, managed, "cancelled");
     }
   }
 
