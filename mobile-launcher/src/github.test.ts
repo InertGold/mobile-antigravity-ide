@@ -4,13 +4,17 @@ import {
   buildCodespaceIdeUrl,
   findTargetCodespace,
   GitHubAuthError,
+  isTransientNetworkError,
   mapCodespaceProgress,
+  NETWORK_WAITING_MESSAGE,
   pollDeviceTokenOnce,
   pollForAccessToken,
   requestDeviceCode,
   selectLowestCost2CoreMachine,
   waitForCodespaceReady,
   type CodespaceSummary,
+  type DevicePollStatus,
+  type DevicePollTrigger,
   type HttpClient,
   type HttpResponse,
 } from "./github.ts";
@@ -149,6 +153,260 @@ describe("Device Flow authentication", () => {
         }),
       (err: unknown) => err instanceof Error && err.name === "AbortError",
     );
+  });
+
+  it("retries across transient Android DNS, fetch, timeout, and HTTP 5xx errors until success", async () => {
+    const events: Array<HttpResponse | Error> = [
+      new Error('Unable to resolve host "github.com": No address associated with hostname'),
+      new TypeError("Failed to fetch"),
+      new Error("NetworkError when attempting to fetch resource."),
+      new Error("Socket timeout while connecting"),
+      { status: 502, data: "Bad Gateway" },
+      { status: 503, data: { error: "temporarily_unavailable" } },
+      {
+        status: 200,
+        data: {
+          access_token: "gho_recovered_token",
+          token_type: "bearer",
+          scope: "codespace read:user",
+        },
+      },
+    ];
+    const observedStatuses: DevicePollStatus[] = [];
+    const sleepCalls: number[] = [];
+
+    const mockHttp: HttpClient = async () => {
+      const next = events.shift();
+      if (!next) {
+        throw new Error("unexpected extra poll");
+      }
+      if (next instanceof Error) {
+        throw next;
+      }
+      return next;
+    };
+
+    assert.equal(
+      isTransientNetworkError(
+        new Error('Unable to resolve host "github.com": No address associated with hostname'),
+      ),
+      true,
+    );
+    assert.equal(isTransientNetworkError(new GitHubAuthError("access_denied", "nope")), false);
+
+    const result = await pollForAccessToken({
+      clientId: "Ov23lihHfcMKO3NsEk3k",
+      deviceCode: "dev_dns_recovery",
+      intervalSeconds: 5,
+      expiresInSeconds: 600,
+      httpClient: mockHttp,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      onStatusChange: (status) => {
+        observedStatuses.push(status);
+      },
+    });
+
+    assert.equal(result.accessToken, "gho_recovered_token");
+    assert.equal(sleepCalls.length, 7);
+    assert.ok(
+      observedStatuses.some(
+        (status) =>
+          status.kind === "network_waiting" &&
+          status.message === NETWORK_WAITING_MESSAGE,
+      ),
+    );
+  });
+
+  it("stops cleanly on expired_token or access_denied even after transient errors", async () => {
+    const expiredQueue: Array<HttpResponse | Error> = [
+      new Error('Unable to resolve host "github.com": No address associated with hostname'),
+      { status: 200, data: { error: "expired_token" } },
+    ];
+    const deniedQueue: Array<HttpResponse | Error> = [
+      { status: 504, data: {} },
+      { status: 200, data: { error: "access_denied" } },
+    ];
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_exp_after_err",
+          intervalSeconds: 5,
+          httpClient: async () => {
+            const next = expiredQueue.shift()!;
+            if (next instanceof Error) throw next;
+            return next;
+          },
+          sleep: async () => {},
+        }),
+      (err: unknown) => err instanceof GitHubAuthError && err.code === "expired_token",
+    );
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_denied_after_504",
+          intervalSeconds: 5,
+          httpClient: async () => {
+            const next = deniedQueue.shift()!;
+            if (next instanceof Error) throw next;
+            return next;
+          },
+          sleep: async () => {},
+        }),
+      (err: unknown) => err instanceof GitHubAuthError && err.code === "access_denied",
+    );
+  });
+
+  it("stops with expired_token when expires_at deadline is reached during transient errors", async () => {
+    let fakeNow = 1_000_000;
+    let pollCalls = 0;
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_timeout",
+          intervalSeconds: 5,
+          expiresInSeconds: 12,
+          now: () => fakeNow,
+          sleep: async (ms) => {
+            fakeNow += ms;
+          },
+          httpClient: async () => {
+            pollCalls += 1;
+            throw new Error('Unable to resolve host "github.com": No address associated with hostname');
+          },
+        }),
+      (err: unknown) => err instanceof GitHubAuthError && err.code === "expired_token",
+    );
+
+    assert.equal(pollCalls, 2);
+  });
+
+  it("skips polling while paused and wakes immediately when triggered", async () => {
+    let paused = true;
+    let pollCalls = 0;
+    let trigger: DevicePollTrigger | undefined;
+    const statuses: DevicePollStatus[] = [];
+
+    let releaseSleep: (() => void) | null = null;
+    const fakeSleep = (ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (ms <= 500) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          const err = new Error("wake");
+          err.name = "AbortError";
+          reject(err);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        releaseSleep = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+      });
+
+    const promise = pollForAccessToken({
+      clientId: "Ov23lihHfcMKO3NsEk3k",
+      deviceCode: "dev_pause_wake",
+      intervalSeconds: 5,
+      expiresInSeconds: 600,
+      isPaused: () => paused,
+      onReady: (t) => {
+        trigger = t;
+      },
+      onStatusChange: (status) => {
+        statuses.push(status);
+      },
+      sleep: fakeSleep,
+      httpClient: async () => {
+        pollCalls += 1;
+        return {
+          status: 200,
+          data: {
+            access_token: "gho_after_resume",
+            token_type: "bearer",
+            scope: "codespace read:user",
+          },
+        };
+      },
+    });
+
+    // Advance one scheduled interval while backgrounded -> must skip network poll.
+    releaseSleep!();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pollCalls, 0);
+    assert.ok(statuses.some((s) => s.kind === "paused"));
+
+    // Simulate returning to foreground -> immediate wake poll succeeds.
+    paused = false;
+    trigger!.checkNow({ graceDelayMs: 300 });
+    const result = await promise;
+    assert.equal(result.accessToken, "gho_after_resume");
+    assert.equal(pollCalls, 1);
+  });
+
+  it("ignores overlapping manual checkNow triggers while a poll is already in flight", async () => {
+    let pollCalls = 0;
+    let trigger: DevicePollTrigger | undefined;
+    let resolveInFlight: ((res: HttpResponse) => void) | null = null;
+
+    const promise = pollForAccessToken({
+      clientId: "Ov23lihHfcMKO3NsEk3k",
+      deviceCode: "dev_inflight",
+      intervalSeconds: 5,
+      expiresInSeconds: 600,
+      onReady: (t) => {
+        trigger = t;
+      },
+      sleep: (_ms, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              const err = new Error("wake");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+        }),
+      httpClient: () => {
+        pollCalls += 1;
+        return new Promise<HttpResponse>((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+    });
+
+    trigger!.checkNow({ manual: true, graceDelayMs: 0 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pollCalls, 1);
+
+    // Second manual tap while first request is in flight must not duplicate HTTP calls.
+    trigger!.checkNow({ manual: true, graceDelayMs: 0 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pollCalls, 1);
+
+    resolveInFlight!({
+      status: 200,
+      data: {
+        access_token: "gho_single_flight",
+        token_type: "bearer",
+        scope: "codespace read:user",
+      },
+    });
+
+    const result = await promise;
+    assert.equal(result.accessToken, "gho_single_flight");
+    assert.equal(pollCalls, 1);
   });
 });
 

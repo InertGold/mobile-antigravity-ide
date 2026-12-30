@@ -34,6 +34,7 @@ import {
 import {
   GitHubApiError,
   GitHubAuthError,
+  NETWORK_WAITING_MESSAGE,
   buildCodespaceIdeUrl,
   createCodespace,
   fetchGitHubUser,
@@ -48,14 +49,18 @@ import {
   waitForCodespaceReady,
   type CodespaceSummary,
   type DeviceCodeResponse,
+  type DevicePollStatus,
+  type DevicePollTrigger,
   type DevboxProgressLabel,
   type GitHubUser,
 } from "./github.ts";
 import {
   copyText,
+  isDocumentHidden,
   openExternalBrowser,
   readPref,
   removePref,
+  subscribeLifecycleEvents,
   writePref,
 } from "./native.ts";
 
@@ -164,6 +169,10 @@ export function App() {
 
   const [deviceData, setDeviceData] = useState<DeviceCodeResponse | null>(null);
   const [pollInterval, setPollInterval] = useState(5);
+  const [devicePollStatus, setDevicePollStatus] = useState<DevicePollStatus>({
+    kind: "polling",
+    intervalSeconds: 5,
+  });
   const [copied, setCopied] = useState(false);
   const [isStartingAuth, setIsStartingAuth] = useState(false);
 
@@ -178,6 +187,8 @@ export function App() {
   const [infoNote, setInfoNote] = useState<string | null>(null);
 
   const authAbortRef = useRef<AbortController | null>(null);
+  const pollTriggerRef = useRef<DevicePollTrigger | null>(null);
+  const isAppForegroundRef = useRef<boolean>(!isDocumentHidden());
   const wakeAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -191,6 +202,7 @@ export function App() {
   );
 
   const clearTimersAndControllers = useCallback(() => {
+    pollTriggerRef.current = null;
     authAbortRef.current?.abort();
     authAbortRef.current = null;
     wakeAbortRef.current?.abort();
@@ -202,6 +214,19 @@ export function App() {
   }, []);
 
   useEffect(() => clearTimersAndControllers, [clearTimersAndControllers]);
+
+  useEffect(() => {
+    isAppForegroundRef.current = !isDocumentHidden();
+    return subscribeLifecycleEvents({
+      onBackground: () => {
+        isAppForegroundRef.current = false;
+      },
+      onForeground: () => {
+        isAppForegroundRef.current = true;
+        pollTriggerRef.current?.checkNow({ graceDelayMs: 300 });
+      },
+    });
+  }, []);
 
   const handleSignOut = useCallback(
     async (message?: string) => {
@@ -313,6 +338,7 @@ export function App() {
 
       setDeviceData(codeRes);
       setPollInterval(codeRes.interval);
+      setDevicePollStatus({ kind: "polling", intervalSeconds: codeRes.interval });
       setScreen("device");
       setIsStartingAuth(false);
 
@@ -322,11 +348,23 @@ export function App() {
         intervalSeconds: codeRes.interval,
         expiresInSeconds: codeRes.expires_in,
         signal: controller.signal,
+        isPaused: () => !isAppForegroundRef.current,
         onIntervalChange: setPollInterval,
+        onStatusChange: (status) => {
+          if (!controller.signal.aborted) {
+            setDevicePollStatus(status);
+          }
+        },
+        onReady: (trigger) => {
+          if (authAbortRef.current === controller) {
+            pollTriggerRef.current = trigger;
+          }
+        },
       });
 
       if (controller.signal.aborted) return;
 
+      pollTriggerRef.current = null;
       await writePref(PREF_KEYS.githubToken, authResult.accessToken);
       setToken(authResult.accessToken);
       setDeviceData(null);
@@ -334,21 +372,31 @@ export function App() {
       await refreshDashboard(authResult.accessToken, activeConfig.fullName);
     } catch (err) {
       if (isAbortError(err)) return;
+      pollTriggerRef.current = null;
       setIsStartingAuth(false);
       setDeviceData(null);
       setError(formatErrorMessage(err));
       setScreen("welcome");
     } finally {
       if (authAbortRef.current === controller) {
+        pollTriggerRef.current = null;
         authAbortRef.current = null;
       }
     }
   }, [activeConfig.clientId, activeConfig.fullName, refreshDashboard]);
 
+  const handleCheckAuthNow = useCallback(() => {
+    if (!pollTriggerRef.current || devicePollStatus.kind === "checking") return;
+    setError(null);
+    pollTriggerRef.current.checkNow({ graceDelayMs: 0, manual: true });
+  }, [devicePollStatus.kind]);
+
   const handleCancelAuth = useCallback(() => {
+    pollTriggerRef.current = null;
     authAbortRef.current?.abort();
     authAbortRef.current = null;
     setDeviceData(null);
+    setDevicePollStatus({ kind: "polling", intervalSeconds: 5 });
     setIsStartingAuth(false);
     setCopied(false);
     setError(null);
@@ -599,8 +647,8 @@ export function App() {
   const userInitial = (user?.login?.charAt(0) || "G").toUpperCase();
 
   return (
-    <div className="min-h-[100dvh] w-full bg-[#0b101b] text-[#eef2f8] pt-safe pb-safe">
-      <main className="mx-auto flex min-h-[calc(100dvh-44px)] w-full max-w-[440px] flex-col px-5">
+    <div className="flex min-h-[100dvh] w-full flex-col bg-[#0b101b] text-[#eef2f8] pt-safe pb-safe">
+      <main className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-5">
         <header className="flex items-start justify-between gap-3 pb-7 pt-2">
           <div className="flex items-center gap-3">
             <BrandMark />
@@ -771,13 +819,47 @@ export function App() {
               Open GitHub &amp; Authorize
             </button>
 
+            <button
+              type="button"
+              disabled={devicePollStatus.kind === "checking"}
+              onClick={handleCheckAuthNow}
+              className="mt-3 flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#2c3c57] bg-[#121926] px-4 py-2.5 text-[14px] font-medium text-[#eef2f8] transition-colors hover:bg-[#182233] disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+            >
+              <RefreshCw
+                className={`h-4 w-4 text-[#5b9dff] ${
+                  devicePollStatus.kind === "checking" ? "animate-spin" : ""
+                }`}
+              />
+              {devicePollStatus.kind === "checking"
+                ? "Checking authorization..."
+                : "I've Authorized — Check Now"}
+            </button>
+
             <div
               aria-live="polite"
-              className="mt-5 flex items-center justify-center gap-2.5 text-[13px] text-[#98a8c0]"
+              className={`mt-5 flex items-center justify-center gap-2.5 text-center text-[13px] ${
+                devicePollStatus.kind === "network_waiting" ||
+                devicePollStatus.kind === "paused"
+                  ? "text-[#cbd5e1]"
+                  : "text-[#98a8c0]"
+              }`}
             >
-              <Loader2 className="h-4 w-4 animate-spin text-[#5b9dff]" />
+              <Loader2
+                className={`h-4 w-4 shrink-0 animate-spin ${
+                  devicePollStatus.kind === "network_waiting" ||
+                  devicePollStatus.kind === "paused"
+                    ? "text-[#fbbf24]"
+                    : "text-[#5b9dff]"
+                }`}
+              />
               <span>
-                Waiting for authorization (checking every {pollInterval}s)...
+                {devicePollStatus.kind === "network_waiting"
+                  ? devicePollStatus.message
+                  : devicePollStatus.kind === "paused"
+                    ? NETWORK_WAITING_MESSAGE
+                    : devicePollStatus.kind === "checking"
+                      ? "Checking authorization now..."
+                      : `Waiting for authorization (checking every ${pollInterval}s)...`}
               </span>
             </div>
 

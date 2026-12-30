@@ -38,8 +38,22 @@ export interface DeviceCodeResponse {
 export type DevicePollResult =
   | { status: "pending"; intervalSeconds: number }
   | { status: "slow_down"; intervalSeconds: number }
+  | { status: "transient_error"; intervalSeconds: number; description: string }
   | { status: "success"; accessToken: string; tokenType: string; scope: string }
   | { status: "error"; error: string; description: string };
+
+export type DevicePollStatus =
+  | { kind: "polling"; intervalSeconds: number }
+  | { kind: "checking" }
+  | { kind: "paused" }
+  | { kind: "network_waiting"; intervalSeconds: number; message: string };
+
+export interface DevicePollTrigger {
+  checkNow: (options?: { graceDelayMs?: number; manual?: boolean }) => void;
+}
+
+export const NETWORK_WAITING_MESSAGE =
+  "Waiting for network / return from browser...";
 
 export interface GitHubUser {
   login: string;
@@ -163,6 +177,51 @@ function parseJsonData<T>(raw: unknown): T {
     return JSON.parse(raw) as T;
   }
   return (raw ?? {}) as T;
+}
+
+function safeParseJsonData<T>(
+  raw: unknown,
+): { ok: true; data: T } | { ok: false } {
+  try {
+    return { ok: true, data: parseJsonData<T>(raw) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function extractThrownErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return (err.message || err.name).trim();
+  }
+  if (typeof err === "string") {
+    return err.trim();
+  }
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    const parts = [record.message, record.error, record.code]
+      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+      .map((value) => value.trim());
+    return parts.join(" ");
+  }
+  return "";
+}
+
+const TRANSIENT_NETWORK_ERROR_RE =
+  /unable to resolve host|no address associated with hostname|failed to fetch|load failed|networkerror|network request failed|network is unreachable|no internet|internet disconnected|err_internet_disconnected|err_name_not_resolved|err_network_changed|err_connection_|sockettimeout|timed out|timeout|econnreset|econnrefused|enotfound|eai_again|ehostunreach|enetunreach|connection reset|connection abort|connection refused|broken pipe|unknownhostexception|connectexception|socketexception|noroutetohostexception|sslexception|eofexception|ioexception/i;
+
+export function isTransientNetworkError(err: unknown): boolean {
+  if (isAbortError(err) || err instanceof GitHubAuthError) {
+    return false;
+  }
+  const message = extractThrownErrorMessage(err);
+  if (!message) {
+    return false;
+  }
+  return TRANSIENT_NETWORK_ERROR_RE.test(message);
 }
 
 function extractApiErrorMessage(data: unknown, fallback: string): string {
@@ -337,21 +396,44 @@ export async function pollDeviceTokenOnce(
   const safeInterval = currentIntervalSeconds > 0 ? currentIntervalSeconds : 5;
   const client = httpClient ?? (await getDefaultHttpClient());
 
-  const response = await client({
-    url: GITHUB_ACCESS_TOKEN_URL,
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    data: {
-      client_id: clientId.trim(),
-      device_code: deviceCode,
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-    },
-  });
+  let response: HttpResponse;
+  try {
+    response = await client({
+      url: GITHUB_ACCESS_TOKEN_URL,
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      data: {
+        client_id: clientId.trim(),
+        device_code: deviceCode,
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      },
+    });
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
+    if (isTransientNetworkError(err)) {
+      return {
+        status: "transient_error",
+        intervalSeconds: safeInterval,
+        description: extractThrownErrorMessage(err) || NETWORK_WAITING_MESSAGE,
+      };
+    }
+    throw err;
+  }
 
-  const data = parseJsonData<Record<string, unknown>>(response.data);
+  const parsed = safeParseJsonData<Record<string, unknown>>(response.data);
+  if (!parsed.ok) {
+    return {
+      status: "transient_error",
+      intervalSeconds: safeInterval,
+      description: `Temporary response error from GitHub (${response.status}).`,
+    };
+  }
+  const data = parsed.data;
 
   if (typeof data.access_token === "string" && data.access_token.length > 0) {
     return {
@@ -375,6 +457,14 @@ export async function pollDeviceTokenOnce(
     const nextInterval =
       serverInterval > safeInterval ? serverInterval : safeInterval + 5;
     return { status: "slow_down", intervalSeconds: nextInterval };
+  }
+
+  if (errorCode === "temporarily_unavailable" || errorCode === "server_error") {
+    return {
+      status: "transient_error",
+      intervalSeconds: safeInterval,
+      description: extractApiErrorMessage(data, NETWORK_WAITING_MESSAGE),
+    };
   }
 
   if (errorCode === "expired_token") {
@@ -406,6 +496,21 @@ export async function pollDeviceTokenOnce(
     };
   }
 
+  if (
+    (response.status >= 500 && response.status < 600) ||
+    response.status === 408 ||
+    response.status === 429
+  ) {
+    return {
+      status: "transient_error",
+      intervalSeconds: safeInterval,
+      description: extractApiErrorMessage(
+        data,
+        `GitHub is temporarily unreachable (${response.status}).`,
+      ),
+    };
+  }
+
   return {
     status: "error",
     error: response.status >= 400 ? `http_${response.status}` : "unknown_error",
@@ -425,7 +530,10 @@ export interface PollForAccessTokenOptions {
   httpClient?: HttpClient;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
+  isPaused?: () => boolean;
   onIntervalChange?: (nextIntervalSeconds: number) => void;
+  onStatusChange?: (status: DevicePollStatus) => void;
+  onReady?: (trigger: DevicePollTrigger) => void;
 }
 
 export async function pollForAccessToken(
@@ -437,18 +545,158 @@ export async function pollForAccessToken(
   const deadline = now() + expiresInMs;
   let intervalSeconds = options.intervalSeconds > 0 ? options.intervalSeconds : 5;
 
+  let inFlight = false;
+  let activeSleepController: AbortController | null = null;
+  let inGraceSleep = false;
+  let pendingImmediate = false;
+  let pendingGraceDelayMs = 0;
+  let pendingManual = false;
+  let resumeAfterInFlight = false;
+  let resumeGraceDelayMs = 0;
+  let lastStatusKey = "";
+
+  const emitStatus = (status: DevicePollStatus) => {
+    const key =
+      status.kind === "polling"
+        ? `polling:${status.intervalSeconds}`
+        : status.kind === "network_waiting"
+          ? `network_waiting:${status.intervalSeconds}:${status.message}`
+          : status.kind;
+    if (key === lastStatusKey) return;
+    lastStatusKey = key;
+    options.onStatusChange?.(status);
+  };
+
+  const sleepWithWake = async (
+    ms: number,
+    isGrace: boolean,
+  ): Promise<"completed" | "woken"> => {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+    const controller = new AbortController();
+    activeSleepController = controller;
+    inGraceSleep = isGrace;
+    const onParentAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      await sleep(ms, controller.signal);
+      return options.signal?.aborted ? "woken" : "completed";
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (isAbortError(err) && controller.signal.aborted) {
+        return "woken";
+      }
+      throw err;
+    } finally {
+      options.signal?.removeEventListener("abort", onParentAbort);
+      if (activeSleepController === controller) {
+        activeSleepController = null;
+        inGraceSleep = false;
+      }
+    }
+  };
+
+  const trigger: DevicePollTrigger = {
+    checkNow: ({ graceDelayMs = 0, manual = false } = {}) => {
+      if (options.signal?.aborted) return;
+      const safeGraceMs = Math.max(0, graceDelayMs);
+      if (inFlight) {
+        if (!manual) {
+          resumeAfterInFlight = true;
+          resumeGraceDelayMs = safeGraceMs;
+        }
+        return;
+      }
+      if (inGraceSleep && !manual) {
+        return;
+      }
+      pendingImmediate = true;
+      if (manual) {
+        pendingManual = true;
+        pendingGraceDelayMs = 0;
+      } else if (!pendingManual) {
+        pendingGraceDelayMs = safeGraceMs;
+      }
+      activeSleepController?.abort();
+    },
+  };
+
+  options.onReady?.(trigger);
+
   while (now() < deadline) {
-    await sleep(intervalSeconds * 1000, options.signal);
     if (options.signal?.aborted) {
       throw createAbortError();
     }
 
-    const result = await pollDeviceTokenOnce(
-      options.clientId,
-      options.deviceCode,
-      intervalSeconds,
-      options.httpClient,
-    );
+    if (!pendingImmediate) {
+      const remainingMs = Math.max(0, deadline - now());
+      if (remainingMs <= 0) break;
+      const outcome = await sleepWithWake(
+        Math.min(intervalSeconds * 1000, remainingMs),
+        false,
+      );
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (outcome === "completed" && !pendingImmediate && now() >= deadline) {
+        break;
+      }
+    }
+
+    if (pendingImmediate) {
+      const graceMs = pendingGraceDelayMs;
+      const isManual = pendingManual;
+      pendingImmediate = false;
+      pendingGraceDelayMs = 0;
+
+      if (graceMs > 0) {
+        const remainingMs = Math.max(0, deadline - now());
+        if (remainingMs <= 0) break;
+        await sleepWithWake(Math.min(graceMs, remainingMs), true);
+        if (options.signal?.aborted) {
+          throw createAbortError();
+        }
+        if (pendingImmediate && pendingManual) {
+          pendingImmediate = false;
+          pendingGraceDelayMs = 0;
+        }
+      }
+
+      if (now() >= deadline) break;
+
+      if (!isManual && !pendingManual && options.isPaused?.()) {
+        emitStatus({ kind: "paused" });
+        continue;
+      }
+      pendingManual = false;
+    } else if (options.isPaused?.()) {
+      emitStatus({ kind: "paused" });
+      continue;
+    }
+
+    if (now() >= deadline) break;
+
+    inFlight = true;
+    resumeAfterInFlight = false;
+    emitStatus({ kind: "checking" });
+    let result: DevicePollResult;
+    try {
+      result = await pollDeviceTokenOnce(
+        options.clientId,
+        options.deviceCode,
+        intervalSeconds,
+        options.httpClient,
+      );
+    } finally {
+      inFlight = false;
+    }
+
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
 
     if (result.status === "success") {
       return {
@@ -459,12 +707,30 @@ export async function pollForAccessToken(
     }
 
     if (result.status === "pending") {
+      resumeAfterInFlight = false;
+      emitStatus({ kind: "polling", intervalSeconds });
       continue;
     }
 
     if (result.status === "slow_down") {
+      resumeAfterInFlight = false;
       intervalSeconds = result.intervalSeconds;
       options.onIntervalChange?.(intervalSeconds);
+      emitStatus({ kind: "polling", intervalSeconds });
+      continue;
+    }
+
+    if (result.status === "transient_error") {
+      emitStatus({
+        kind: "network_waiting",
+        intervalSeconds,
+        message: NETWORK_WAITING_MESSAGE,
+      });
+      if (resumeAfterInFlight && !options.isPaused?.()) {
+        pendingImmediate = true;
+        pendingGraceDelayMs = resumeGraceDelayMs;
+        resumeAfterInFlight = false;
+      }
       continue;
     }
 
