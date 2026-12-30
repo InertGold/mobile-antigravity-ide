@@ -1,0 +1,36 @@
+{
+  "name": "zero-gravity-ide-launcher",
+  "private": true,
+  "version": "2.0.0",
+  "description": "Zero Gravity IDE Android APK launcher for GitHub Codespaces and Google Antigravity CLI (agy)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5175 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --port 4175 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/github.test.ts",
+    "cap:sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/browser": "^7.0.5",
+    "@capacitor/clipboard": "^7.0.4",
+    "@capacitor/core": "^7.6.11",
+    "@capacitor/preferences": "^7.0.4",
+    "lucide-react": "^0.511.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.11",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6"
+  }
+}

@@ -8,6 +8,9 @@ node_modules/
 !.env.example
 *.key
 *.pem
+*.keystore
+*.jks
+local.properties
 
 # SQLite databases & WAL files
 *.db
@@ -29,6 +32,9 @@ node_modules/
 dist/
 app/dist/
 build/
+android/app/build/
+mobile-launcher/android/app/build/
+*.apk
 out/
 coverage/
 *.log

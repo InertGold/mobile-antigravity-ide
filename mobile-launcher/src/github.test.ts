@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  buildCodespaceIdeUrl,
+  findTargetCodespace,
+  GitHubAuthError,
+  mapCodespaceProgress,
+  pollDeviceTokenOnce,
+  pollForAccessToken,
+  requestDeviceCode,
+  selectLowestCost2CoreMachine,
+  waitForCodespaceReady,
+  type CodespaceSummary,
+  type HttpClient,
+  type HttpResponse,
+} from "./github.ts";
+import { parseRepoSlug, resolveLauncherConfig } from "./config.ts";
+
+describe("Device Flow authentication", () => {
+  it("requests a device code with scope codespace read:user", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    let capturedUrl = "";
+
+    const mockHttp: HttpClient = async (req) => {
+      capturedUrl = req.url;
+      capturedBody = req.data;
+      return {
+        status: 200,
+        data: {
+          device_code: "dev_123",
+          user_code: "ABCD-EFGH",
+          verification_uri: "https://github.com/login/device",
+          expires_in: 900,
+          interval: 5,
+        },
+      };
+    };
+
+    const res = await requestDeviceCode("Ov23lihHfcMKO3NsEk3k", mockHttp);
+    assert.equal(capturedUrl, "https://github.com/login/device/code");
+    assert.equal(capturedBody?.client_id, "Ov23lihHfcMKO3NsEk3k");
+    assert.equal(capturedBody?.scope, "codespace read:user");
+    assert.equal(res.user_code, "ABCD-EFGH");
+    assert.equal(res.interval, 5);
+  });
+
+  it("handles authorization_pending, slow_down, and success during polling", async () => {
+    const queue: HttpResponse[] = [
+      { status: 200, data: { error: "authorization_pending" } },
+      { status: 200, data: { error: "slow_down", interval: 10 } },
+      {
+        status: 200,
+        data: {
+          access_token: "gho_test_token_value",
+          token_type: "bearer",
+          scope: "codespace read:user",
+        },
+      },
+    ];
+    const sleepCalls: number[] = [];
+    const intervalUpdates: number[] = [];
+
+    const mockHttp: HttpClient = async () => queue.shift()!;
+
+    const result = await pollForAccessToken({
+      clientId: "Ov23lihHfcMKO3NsEk3k",
+      deviceCode: "dev_abc",
+      intervalSeconds: 5,
+      expiresInSeconds: 600,
+      httpClient: mockHttp,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      onIntervalChange: (next) => {
+        intervalUpdates.push(next);
+      },
+    });
+
+    assert.equal(result.accessToken, "gho_test_token_value");
+    assert.deepEqual(sleepCalls, [5000, 5000, 10000]);
+    assert.deepEqual(intervalUpdates, [10]);
+  });
+
+  it("increments interval by 5s when slow_down omits interval", async () => {
+    const mockHttp: HttpClient = async () => ({
+      status: 200,
+      data: JSON.stringify({ error: "slow_down" }),
+    });
+
+    const result = await pollDeviceTokenOnce(
+      "Ov23lihHfcMKO3NsEk3k",
+      "dev_abc",
+      5,
+      mockHttp,
+    );
+    assert.deepEqual(result, { status: "slow_down", intervalSeconds: 10 });
+  });
+
+  it("returns clear errors for expired_token and access_denied", async () => {
+    const expiredHttp: HttpClient = async () => ({
+      status: 200,
+      data: { error: "expired_token" },
+    });
+    const deniedHttp: HttpClient = async () => ({
+      status: 200,
+      data: { error: "access_denied" },
+    });
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_1",
+          intervalSeconds: 5,
+          httpClient: expiredHttp,
+          sleep: async () => {},
+        }),
+      (err: unknown) => err instanceof GitHubAuthError && err.code === "expired_token",
+    );
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_2",
+          intervalSeconds: 5,
+          httpClient: deniedHttp,
+          sleep: async () => {},
+        }),
+      (err: unknown) => err instanceof GitHubAuthError && err.code === "access_denied",
+    );
+  });
+
+  it("stops immediately when aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const mockHttp: HttpClient = async () => {
+      throw new Error("should not call http when aborted");
+    };
+
+    await assert.rejects(
+      () =>
+        pollForAccessToken({
+          clientId: "Ov23lihHfcMKO3NsEk3k",
+          deviceCode: "dev_abort",
+          intervalSeconds: 5,
+          signal: controller.signal,
+          httpClient: mockHttp,
+        }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+  });
+});
+
+describe("Codespaces machine selection and matching", () => {
+  it("prefers basicLinux32gb when available", () => {
+    const chosen = selectLowestCost2CoreMachine([
+      { name: "standardLinux32gb", cpus: 4, memory_in_bytes: 16e9, storage_in_bytes: 32e9 },
+      { name: "basicLinux32gb", cpus: 2, memory_in_bytes: 8e9, storage_in_bytes: 32e9 },
+      { name: "other2Core", cpus: 2, memory_in_bytes: 4e9, storage_in_bytes: 16e9 },
+    ]);
+    assert.equal(chosen, "basicLinux32gb");
+  });
+
+  it("picks the lowest-cost 2-core fallback when basicLinux32gb is absent", () => {
+    const chosen = selectLowestCost2CoreMachine([
+      { name: "fourCore16gb", cpus: 4, memory_in_bytes: 16e9, storage_in_bytes: 32e9 },
+      { name: "twoCore8gb64d", cpus: 2, memory_in_bytes: 8e9, storage_in_bytes: 64e9 },
+      { name: "twoCore8gb32d", cpus: 2, memory_in_bytes: 8e9, storage_in_bytes: 32e9 },
+      { name: "twoCore4gb32d", cpus: 2, memory_in_bytes: 4e9, storage_in_bytes: 32e9 },
+    ]);
+    assert.equal(chosen, "twoCore4gb32d");
+  });
+
+  it("falls back to basicLinux32gb when machines list is empty", () => {
+    assert.equal(selectLowestCost2CoreMachine([]), "basicLinux32gb");
+  });
+
+  it("matches exact target repo before forks named mobile-antigravity-ide", () => {
+    const codespaces: CodespaceSummary[] = [
+      {
+        name: "fork-space-1",
+        state: "Available",
+        repository: {
+          full_name: "someuser/mobile-antigravity-ide",
+          name: "mobile-antigravity-ide",
+        },
+      },
+      {
+        name: "main-space-2",
+        state: "Shutdown",
+        repository: {
+          full_name: "InertGold/mobile-antigravity-ide",
+          name: "mobile-antigravity-ide",
+        },
+      },
+    ];
+    assert.equal(
+      findTargetCodespace(codespaces, "InertGold/mobile-antigravity-ide")?.name,
+      "main-space-2",
+    );
+  });
+
+  it("falls back to a fork named mobile-antigravity-ide", () => {
+    const codespaces: CodespaceSummary[] = [
+      {
+        name: "unrelated-app",
+        state: "Available",
+        repository: { full_name: "me/other-repo", name: "other-repo" },
+      },
+      {
+        name: "my-fork-devbox",
+        state: "Shutdown",
+        repository: {
+          full_name: "me/mobile-antigravity-ide",
+          name: "mobile-antigravity-ide",
+        },
+      },
+    ];
+    assert.equal(
+      findTargetCodespace(codespaces, "InertGold/mobile-antigravity-ide")?.name,
+      "my-fork-devbox",
+    );
+  });
+});
+
+describe("URL construction, progress states, and repo config", () => {
+  it("constructs the port 8787 Codespaces URL", () => {
+    assert.equal(
+      buildCodespaceIdeUrl("silver-orbit-x9abc"),
+      "https://silver-orbit-x9abc-8787.app.github.dev",
+    );
+  });
+
+  it("rejects invalid codespace names for URL construction", () => {
+    assert.throws(() => buildCodespaceIdeUrl("evil.com/path?x=1"));
+    assert.throws(() => buildCodespaceIdeUrl(""));
+  });
+
+  it("maps creating, waking, starting bridge, and ready progress states", async () => {
+    assert.deepEqual(mapCodespaceProgress("Queued", true), {
+      phase: "creating",
+      label: "Creating Devbox...",
+    });
+    assert.deepEqual(mapCodespaceProgress("Starting", false), {
+      phase: "waking",
+      label: "Waking Devbox...",
+    });
+
+    const states = ["Queued", "Starting", "Available"];
+    const observedLabels: string[] = [];
+
+    const ready = await waitForCodespaceReady({
+      token: "gho_test",
+      codespaceName: "zero-gravity-123",
+      isCreating: true,
+      pollIntervalMs: 1,
+      bridgeGraceMs: 1,
+      httpClient: async () => ({
+        status: 200,
+        data: { name: "zero-gravity-123", state: states.shift() ?? "Available" },
+      }),
+      sleep: async () => {},
+      onProgress: (update) => observedLabels.push(update.label),
+    });
+
+    assert.equal(ready.state, "Available");
+    assert.deepEqual(observedLabels, [
+      "Creating Devbox...",
+      "Waking Devbox...",
+      "Starting Bridge...",
+      "Ready",
+    ]);
+  });
+
+  it("validates custom repo slugs and defaults cleanly", () => {
+    assert.equal(parseRepoSlug("InertGold/mobile-antigravity-ide")?.fullName, "InertGold/mobile-antigravity-ide");
+    assert.equal(parseRepoSlug("bad/../../repo"), null);
+    assert.equal(parseRepoSlug("only-owner"), null);
+
+    const cfg = resolveLauncherConfig({ clientId: "", repo: "invalid" });
+    assert.equal(cfg.clientId, "Ov23lihHfcMKO3NsEk3k");
+    assert.equal(cfg.fullName, "InertGold/mobile-antigravity-ide");
+    assert.equal(cfg.isCustomClientId, false);
+    assert.equal(cfg.isCustomRepo, false);
+  });
+});
