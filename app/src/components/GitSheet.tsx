@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { unifiedMergeView } from "@codemirror/merge";
 import { EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -10,6 +11,7 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
+  ChevronDown,
   Code2,
   GitBranch,
   Minus,
@@ -60,6 +62,7 @@ export function GitSheet() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const [commitMsg, setCommitMsg] = useState("");
+  const [branchSheetOpen, setBranchSheetOpen] = useState(false);
   const [newBranchOpen, setNewBranchOpen] = useState(false);
   const [newBranchName, setNewBranchName] = useState("");
   const [remoteError, setRemoteError] = useState<string | null>(null);
@@ -81,6 +84,7 @@ export function GitSheet() {
       setDiffError(null);
       setRemoteError(null);
       setPendingSensitiveStage(null);
+      setBranchSheetOpen(false);
       setNewBranchOpen(false);
     }
   }, [open]);
@@ -288,26 +292,40 @@ export function GitSheet() {
             {/* Branch & Remote row */}
             <div className="space-y-2">
               <div className="flex items-center gap-1.5">
-                <select
+                <button
+                  type="button"
                   aria-label="Switch branch"
+                  aria-haspopup="dialog"
+                  aria-expanded={branchSheetOpen}
                   data-testid="git-branch-select"
-                  value={gitStatus.branch ?? ""}
-                  onChange={(e) => {
-                    if (e.target.value && e.target.value !== gitStatus.branch) {
-                      void switchOrCreateGitBranch(e.target.value, false);
-                    }
-                  }}
-                  className="flex-1 h-8 px-2 rounded-lg bg-canvas border border-line text-[12px] font-mono text-ink focus:outline-none focus:border-accent"
+                  onClick={() => setBranchSheetOpen(true)}
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#0b101b] border border-[#2a3952] hover:border-accent/50 text-[12px] font-mono text-[#eef2f8] flex items-center justify-between gap-1.5 transition-colors"
                 >
-                  {gitStatus.branch && !gitStatus.branches.includes(gitStatus.branch) && (
-                    <option value={gitStatus.branch}>{gitStatus.branch}</option>
+                  <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <GitBranch className="w-3.5 h-3.5 text-accent shrink-0" />
+                    <span className="truncate">{gitStatus.branch || "HEAD"}</span>
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#6c7d97] shrink-0" />
+                </button>
+                {branchSheetOpen &&
+                  createPortal(
+                    <GitBranchSheet
+                      currentBranch={gitStatus.branch}
+                      branches={gitStatus.branches}
+                      onClose={() => setBranchSheetOpen(false)}
+                      onSelectBranch={(b) => {
+                        setBranchSheetOpen(false);
+                        if (b && b !== gitStatus.branch) {
+                          void switchOrCreateGitBranch(b, false);
+                        }
+                      }}
+                      onNewBranch={() => {
+                        setBranchSheetOpen(false);
+                        setNewBranchOpen(true);
+                      }}
+                    />,
+                    document.body
                   )}
-                  {gitStatus.branches.map((b) => (
-                    <option key={b} value={b}>
-                      {b}
-                    </option>
-                  ))}
-                </select>
                 <button
                   type="button"
                   data-testid="git-new-branch-toggle"
@@ -589,6 +607,107 @@ function GitFileRow({
       >
         {staged ? <Minus className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
       </button>
+    </div>
+  );
+}
+
+export function GitBranchSheet({
+  currentBranch,
+  branches,
+  onClose,
+  onSelectBranch,
+  onNewBranch,
+}: {
+  currentBranch: string | null;
+  branches: string[];
+  onClose: () => void;
+  onSelectBranch: (branch: string) => void;
+  onNewBranch: () => void;
+}) {
+  const uniqueBranches =
+    currentBranch && !branches.includes(currentBranch)
+      ? [currentBranch, ...branches]
+      : branches;
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Switch branch"
+      data-testid="git-branch-sheet"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-[#0b101b] border border-[#233046] shadow-2xl overflow-hidden max-h-[72dvh] flex flex-col pb-safe"
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        <div className="flex justify-center pt-2.5 pb-1 shrink-0 sm:hidden">
+          <span className="w-9 h-1 rounded-full bg-[#2a3952]" />
+        </div>
+
+        <div className="px-4 py-3 border-b border-[#1d283b] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <GitBranch className="w-4 h-4 text-accent shrink-0" />
+            <h2 className="text-[15px] font-semibold text-[#eef2f8] truncate">
+              Switch Branch
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 w-9 rounded-lg flex items-center justify-center text-[#98a8c0] hover:text-[#eef2f8] hover:bg-[#182233] shrink-0"
+            aria-label="Close branch switcher"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-3 overflow-y-auto flex-1 min-h-0 space-y-1.5">
+          <button
+            type="button"
+            onClick={onNewBranch}
+            data-testid="git-branch-sheet-new-btn"
+            className="w-full min-h-[44px] px-3.5 rounded-xl bg-accent-dim hover:bg-accent text-white text-[13px] font-semibold flex items-center justify-center gap-2 transition-colors mb-2"
+          >
+            <Plus className="w-4 h-4 shrink-0" />
+            New Branch
+          </button>
+
+          {uniqueBranches.length === 0 ? (
+            <div className="rounded-xl bg-[#121926] border border-[#233046] px-4 py-5 text-center text-[12.5px] text-[#98a8c0]">
+              No branches found yet.
+            </div>
+          ) : (
+            uniqueBranches.map((branch) => {
+              const selected = branch === currentBranch;
+              return (
+                <button
+                  key={branch}
+                  type="button"
+                  data-testid={`git-branch-row-${branch}`}
+                  onClick={() => onSelectBranch(branch)}
+                  className={`w-full min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors ${
+                    selected
+                      ? "bg-[#121926] border-accent/45 text-[#eef2f8]"
+                      : "bg-[#0f1623] border-[#1d283b] hover:bg-[#162032] text-[#d6e0f0]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <GitBranch
+                      className={`w-4 h-4 shrink-0 ${
+                        selected ? "text-accent" : "text-[#6c7d97]"
+                      }`}
+                    />
+                    <span className="text-[13px] font-mono truncate">{branch}</span>
+                  </div>
+                  {selected && <Check className="w-4 h-4 text-accent shrink-0" />}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
     </div>
   );
 }

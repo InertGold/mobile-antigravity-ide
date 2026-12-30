@@ -22,11 +22,13 @@ if curl -sf --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
   exit 0
 fi
 
-# Clean up stale PID file if process is no longer alive
+# Clean up stale PID file if watchdog process is no longer alive
+WATCHDOG_RUNNING=0
 if [[ -f "$PID_FILE" ]]; then
   OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
-    echo "[start-devbox] Bridge process ${OLD_PID} is running; waiting for health..."
+    echo "[start-devbox] Watchdog process ${OLD_PID} is running; waiting for health..."
+    WATCHDOG_RUNNING=1
   else
     rm -f "$PID_FILE"
   fi
@@ -43,13 +45,13 @@ if [[ ! -f "$REPO_ROOT/app/dist/index.html" ]]; then
   (cd "$REPO_ROOT" && bun run --cwd app build >>"$LOG_FILE" 2>&1)
 fi
 
-if ! [[ -f "$PID_FILE" ]]; then
-  echo "[start-devbox] $(date -u +%Y-%m-%dT%H:%M:%SZ) Starting bridge on ${HOST}:${PORT} (repo=${REPO_ROOT})" >>"$LOG_FILE"
+if [[ "$WATCHDOG_RUNNING" -eq 0 ]]; then
+  echo "[start-devbox] $(date -u +%Y-%m-%dT%H:%M:%SZ) Starting bridge watchdog on ${HOST}:${PORT} (repo=${REPO_ROOT})" >>"$LOG_FILE"
   cd "$REPO_ROOT"
   if command -v setsid >/dev/null 2>&1; then
-    setsid bun run --cwd bridge start </dev/null >>"$LOG_FILE" 2>&1 &
+    setsid bash "$SCRIPT_DIR/watchdog-bridge.sh" </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup bun run --cwd bridge start </dev/null >>"$LOG_FILE" 2>&1 &
+    nohup bash "$SCRIPT_DIR/watchdog-bridge.sh" </dev/null >>"$LOG_FILE" 2>&1 &
   fi
   BRIDGE_PID=$!
   echo "$BRIDGE_PID" > "$PID_FILE"

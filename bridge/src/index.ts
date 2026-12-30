@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { AcpSessionManager } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
 import { AgyAuthFlowManager } from "./cli/auth-flow.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, redactSensitive } from "./config.ts";
 import { ConfigManager } from "./config/manager.ts";
 import { EventStore } from "./db/store.ts";
 import { ShadowCheckpointManager } from "./git/checkpoints.ts";
@@ -95,3 +95,25 @@ async function shutdown(signal: string): Promise<void> {
 
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+process.on("unhandledRejection", (reason) => {
+  const raw = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  console.error(
+    JSON.stringify({
+      event: "unhandled_rejection",
+      error: redactSensitive(raw),
+      timestamp: new Date().toISOString(),
+    })
+  );
+});
+
+process.on("uncaughtException", (err) => {
+  const raw = err instanceof Error ? err.stack || err.message : String(err);
+  console.error(
+    JSON.stringify({
+      event: "uncaught_exception",
+      error: redactSensitive(raw),
+      timestamp: new Date().toISOString(),
+    })
+  );
+});

@@ -272,6 +272,10 @@ export class JailedGitService {
     const branches = branchesRes.exitCode === 0
       ? branchesRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean)
       : [];
+    // Include active unborn branch (0 commits yet) so UI selectors never show an empty list.
+    if (!detached && branch && branch !== "(unknown)" && !branches.includes(branch)) {
+      branches.unshift(branch);
+    }
     const hasRemote = remoteRes.exitCode === 0 && remoteRes.stdout.trim().length > 0;
 
     return {
@@ -553,6 +557,11 @@ export class JailedGitService {
         );
       }
     } else {
+      // Allow re-selecting the active unborn branch (0 commits yet) without failing show-ref.
+      const currentStatus = await this.getStatus(projectName, projectId, projectRealRoot);
+      if (!currentStatus.detached && currentStatus.branch === trimmed) {
+        return { ok: true, branch: trimmed, status: currentStatus };
+      }
       const existsRes = await runGitCmd(
         ["show-ref", "--verify", "--quiet", `refs/heads/${trimmed}`],
         projectRealRoot
