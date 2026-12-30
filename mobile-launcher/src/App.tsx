@@ -96,9 +96,9 @@ function BrandMark() {
       src={logoMarkUrl}
       alt=""
       aria-hidden="true"
-      width={50}
-      height={50}
-      className="pointer-events-none h-[50px] w-[50px] shrink-0 select-none object-contain"
+      width={64}
+      height={64}
+      className="pointer-events-none h-16 w-16 shrink-0 select-none object-contain"
       draggable={false}
     />
   );
