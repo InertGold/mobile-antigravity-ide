@@ -11,6 +11,8 @@ export type StoredEventType =
   | "tool_call_update"
   | "usage_update"
   | "session_info_update"
+  | "session_title_updated"
+  | "session_model_update"
   | "available_commands_update"
   | "session/request_permission"
   | "permission_resolved"
@@ -21,6 +23,24 @@ export type StoredEventType =
   | "checkpoint_created"
   | "session_rewound"
   | string;
+
+export interface ModelOption {
+  id: string;
+  name: string;
+  family: string;
+  effort: string | null;
+}
+
+export interface ActiveModelInfo {
+  id: string | null;
+  label: string;
+  family: string | null;
+  effort: string | null;
+}
+
+export const SetSessionModelRequestSchema = z.object({
+  modelId: z.string().trim().min(1, "modelId is required.").max(128),
+});
 
 export interface ProjectRecord {
   id: string;
@@ -561,6 +581,7 @@ export interface WsReplayCompleteFrame {
   status: SessionStatus;
   pendingPermissionRequestIds: string[];
   pendingPermissions: PermissionRequestPayload[];
+  model?: ActiveModelInfo | null;
 }
 
 export interface SessionStateResponse {
@@ -568,6 +589,7 @@ export interface SessionStateResponse {
   status: SessionStatus;
   latestEventId: number;
   pendingPermissions: PermissionRequestPayload[];
+  model: ActiveModelInfo;
 }
 
 export interface WsErrorFrame {

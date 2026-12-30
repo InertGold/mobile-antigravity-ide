@@ -1,6 +1,7 @@
 import type { WSContext } from "hono/ws";
 import type { EventStore } from "../db/store.ts";
 import type {
+  ActiveModelInfo,
   BridgeEvent,
   PermissionRequestPayload,
   SessionStatus,
@@ -44,7 +45,8 @@ export class WsHub {
     lastEventId: number,
     status: SessionStatus,
     pendingPermissionRequestIds: string[],
-    pendingPermissions: PermissionRequestPayload[] = []
+    pendingPermissions: PermissionRequestPayload[] = [],
+    model?: ActiveModelInfo | null
   ): { replayedCount: number; latestEventId: number } {
     const key = getSocketKey(ws);
     const sub: Subscriber = {
@@ -96,6 +98,7 @@ export class WsHub {
       status: effectiveStatus,
       pendingPermissionRequestIds: effectivePendingIds,
       pendingPermissions,
+      ...(model ? { model } : {}),
     };
 
     if (!safeSend(sub, replayDone)) {

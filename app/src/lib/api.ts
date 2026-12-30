@@ -19,6 +19,8 @@ import type {
   ManagedProcessInfo,
   McpConfig,
   McpConfigResponse,
+  ActiveModelInfo,
+  ModelOption,
   PreviewErrorRecord,
   ProcessLogEntry,
   ProcessScriptsResponse,
@@ -463,6 +465,28 @@ export async function clearPreviewErrors(
 export async function fetchPreviewPorts(): Promise<number[]> {
   const res = await requestJson<{ ports: number[] }>("/api/preview/ports");
   return Array.isArray(res.ports) ? res.ports : [];
+}
+
+export async function fetchModels(
+  sessionId?: string
+): Promise<{ activeModel: ActiveModelInfo | null; models: ModelOption[] }> {
+  const url = sessionId
+    ? `/api/models?${new URLSearchParams({ sessionId })}`
+    : "/api/models";
+  return requestJson<{ activeModel: ActiveModelInfo | null; models: ModelOption[] }>(url);
+}
+
+export async function setSessionModel(
+  sessionId: string,
+  modelId: string
+): Promise<{ ok: true; model: ActiveModelInfo }> {
+  return requestJson<{ ok: true; model: ActiveModelInfo }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/model`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ modelId }),
+    }
+  );
 }
 
 export async function fetchSessions(projectId?: string): Promise<SessionRecord[]> {

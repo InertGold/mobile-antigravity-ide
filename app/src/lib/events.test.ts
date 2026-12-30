@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   classifyPermissionActions,
+  deriveChatTitle,
   deriveSessionView,
+  isGenericChatTitle,
   mergePendingPermissions,
   normalizePermissionRequest,
 } from "./events.ts";
@@ -247,5 +249,21 @@ describe("defensive permission payload parsing and state derivation", () => {
     expect(view.pendingPermissions[0]?.requestId).toBe("perm_2b467c20_1");
     expect(view.pendingPermissions[0]?.isDaemon).toBe(true);
     expect(view.resolvedPermissionIds).toEqual([]);
+  });
+
+  test("isGenericChatTitle and deriveChatTitle handle empty, hex, and long prompts", () => {
+    expect(isGenericChatTitle(null)).toBe(true);
+    expect(isGenericChatTitle("New Chat")).toBe(true);
+    expect(isGenericChatTitle("Session 12ab34cd")).toBe(true);
+    expect(isGenericChatTitle("PeakFit Gym")).toBe(false);
+
+    expect(deriveChatTitle("   Build   PeakFit   landing page\nextra line")).toBe(
+      "Build PeakFit landing page"
+    );
+    const longTitle = deriveChatTitle(
+      "Refactor the dev server process manager to prefer bun static server over python3"
+    );
+    expect(longTitle.endsWith("…")).toBe(true);
+    expect(longTitle.length).toBeLessThanOrEqual(38);
   });
 });

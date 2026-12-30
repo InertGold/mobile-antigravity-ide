@@ -22,6 +22,56 @@ const MAX_PACKAGE_JSON_BYTES = 512 * 1024;
 const SCRIPT_PRIORITY = ["dev", "start", "serve", "preview", "build", "test", "lint", "typecheck"];
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
+/**
+ * Generates a working static file server command preferring Bun (always installed in the
+ * Devbox image, no auto-bundling of vanilla HTML/CSS/JS sites, strict path-traversal guard).
+ */
+export function buildStaticServerCommand(
+  port = 8000,
+  runtimes?: { hasBun?: boolean; hasPython3?: boolean }
+): { command: string; hint: string } {
+  const hasBun = runtimes?.hasBun ?? Boolean(Bun.which("bun"));
+  const hasPython3 = runtimes?.hasPython3 ?? Boolean(Bun.which("python3"));
+
+  if (hasBun) {
+    // Double-quotes only inside JS so the command works cleanly inside sh -c "..." or single quotes.
+    const js = [
+      'const path=require("node:path");',
+      "const root=process.cwd();",
+      'const MIME={".html":"text/html; charset=utf-8",".htm":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".mjs":"text/javascript; charset=utf-8",".json":"application/json; charset=utf-8",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".gif":"image/gif",".webp":"image/webp",".ico":"image/x-icon",".woff":"font/woff",".woff2":"font/woff2",".ttf":"font/ttf",".txt":"text/plain; charset=utf-8",".xml":"application/xml",".wasm":"application/wasm",".map":"application/json"};',
+      `const srv=Bun.serve({port:${port},hostname:"127.0.0.1",async fetch(req){`,
+      'const u=new URL(req.url);let p="/";',
+      'try{p=decodeURIComponent(u.pathname);}catch{return new Response("Bad Request",{status:400});}',
+      'if(p.includes("\\0"))return new Response("Bad Request",{status:400});',
+      'const rel=p==="/"||p.endsWith("/")?p+"index.html":p;',
+      'const fp=path.resolve(root,"."+rel);',
+      'if(fp!==root&&!fp.startsWith(root+path.sep))return new Response("Forbidden",{status:403});',
+      'const f=Bun.file(fp);',
+      'if(!(await f.exists()))return new Response("Not Found",{status:404});',
+      'const ext=path.extname(fp).toLowerCase();',
+      'return new Response(f,{headers:{"Content-Type":MIME[ext]||f.type||"application/octet-stream"}});',
+      "}});",
+      'console.log("Static server listening on http://localhost:"+srv.port);',
+    ].join("");
+    return {
+      command: `bun -e '${js}'`,
+      hint: `Bun static server on :${port}`,
+    };
+  }
+
+  if (hasPython3) {
+    return {
+      command: `python3 -m http.server ${port} --bind 127.0.0.1`,
+      hint: `Python static server on :${port}`,
+    };
+  }
+
+  return {
+    command: `bun -e 'const s=Bun.serve({port:${port},hostname:"127.0.0.1",fetch:()=>new Response("OK")});console.log("http://localhost:"+s.port);'`,
+    hint: `Static server on :${port}`,
+  };
+}
+
 const PORT_PATTERNS: RegExp[] = [
   /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{2,5})/gi,
   /(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})/gi,
@@ -442,19 +492,21 @@ export class ProcessManager {
       if (lower.includes("flask")) stackHints.add("Flask");
 
       if (scripts.length === 0) {
+        const staticPreset = buildStaticServerCommand(8000);
         scripts.push({
-          name: "http",
-          command: "python3 -m http.server 8000",
+          name: "static",
+          command: staticPreset.command,
           source: "stack",
-          hint: "Static server on :8000",
+          hint: staticPreset.hint,
         });
       }
     } else if (!hasPackageJson && existsSync(join(realRoot, "index.html"))) {
+      const staticPreset = buildStaticServerCommand(8000);
       scripts.push({
         name: "static",
-        command: "python3 -m http.server 8000",
+        command: staticPreset.command,
         source: "stack",
-        hint: "Serve index.html on :8000",
+        hint: staticPreset.hint,
       });
     }
 

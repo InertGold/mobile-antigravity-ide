@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   ChatTab,
   formatSessionTitle,
+  ModelEffortPill,
   PermissionApprovalCard,
   PermissionResyncBar,
 } from "./ChatTab.tsx";
@@ -143,5 +144,28 @@ describe("ChatTab sticky permission approval bar", () => {
     const html = renderToStaticMarkup(<ChatTab />);
     expect(html).not.toContain("<select");
     expect(html).toContain("New Chat");
+  });
+
+  test("renders ModelEffortPill with active family/effort and omits empty effort", () => {
+    const fullHtml = renderToStaticMarkup(
+      <ModelEffortPill
+        model={{
+          id: "gemini-helium-high",
+          label: "Gemini Helium (High)",
+          family: "Gemini Helium",
+          effort: "High",
+        }}
+        onClick={() => {}}
+      />
+    );
+    expect(fullHtml).toContain('data-testid="chat-model-pill"');
+    expect(fullHtml).toContain("Gemini Helium");
+    expect(fullHtml).toContain("High");
+
+    const defaultHtml = renderToStaticMarkup(
+      <ModelEffortPill model={null} onClick={() => {}} />
+    );
+    expect(defaultHtml).toContain("Default model");
+    expect(defaultHtml).not.toContain("·");
   });
 });

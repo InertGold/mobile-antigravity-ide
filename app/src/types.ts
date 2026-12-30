@@ -161,6 +161,20 @@ export interface WsEventFrame<TPayload = unknown> {
   created_at: number;
 }
 
+export interface ModelOption {
+  id: string;
+  name: string;
+  family: string;
+  effort: string | null;
+}
+
+export interface ActiveModelInfo {
+  id: string | null;
+  label: string;
+  family: string | null;
+  effort: string | null;
+}
+
 export interface WsReplayCompleteFrame {
   kind: "replay_complete";
   sessionId: string;
@@ -170,6 +184,7 @@ export interface WsReplayCompleteFrame {
   status: SessionStatus;
   pendingPermissionRequestIds: string[];
   pendingPermissions?: PermissionRequestPayload[];
+  model?: ActiveModelInfo | null;
 }
 
 export interface SessionStateResponse {
@@ -177,6 +192,7 @@ export interface SessionStateResponse {
   status: SessionStatus;
   latestEventId: number;
   pendingPermissions: PermissionRequestPayload[];
+  model?: ActiveModelInfo;
 }
 
 export interface WsErrorFrame {
@@ -335,7 +351,7 @@ export interface ProcessScriptsResponse {
 
 // ---------- Phase 1B: Visual Config (.env / Rules / MCP) ----------
 
-export type ConfigTabId = "env" | "rules" | "skills" | "mcp";
+export type ConfigTabId = "model" | "env" | "rules" | "skills" | "mcp";
 export type AllowedEnvFile = ".env" | ".env.local" | ".env.example";
 
 export interface EnvEntry {

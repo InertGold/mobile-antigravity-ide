@@ -707,6 +707,39 @@ export function deriveSessionView(events: BridgeEvent[]): DerivedSessionView {
   };
 }
 
+const GENERIC_SESSION_TITLE_RE = /^session\s+[0-9a-f]{4,}$/i;
+
+export function isGenericChatTitle(title: string | null | undefined): boolean {
+  const trimmed = title?.trim();
+  if (!trimmed) return true;
+  if (/^new chat$/i.test(trimmed)) return true;
+  return GENERIC_SESSION_TITLE_RE.test(trimmed);
+}
+
+/**
+ * Derives a compact chat thread title from the user's first prompt.
+ * Takes the first non-empty line, collapses whitespace, and trims cleanly with "…".
+ */
+export function deriveChatTitle(rawText: string, maxLen = 38): string {
+  const lines = rawText.split(/\r?\n/);
+  let firstLine = "";
+  for (const line of lines) {
+    const cleaned = line
+      .replace(/^\s*#+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) continue;
+    firstLine = cleaned;
+    break;
+  }
+  if (!firstLine) return "";
+  if (firstLine.length <= maxLen) return firstLine;
+  const slice = firstLine.slice(0, maxLen - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= 18 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[.,;:\-]+$/, "").trim()}…`;
+}
+
 export function computeLineStats(oldText: string, newText: string): { added: number; removed: number } {
   const oldLines = oldText.length === 0 ? [] : oldText.split("\n");
   const newLines = newText.length === 0 ? [] : newText.split("\n");

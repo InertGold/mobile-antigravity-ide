@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  fetchPreviewPorts,
   fetchProcessLogs,
   fetchProcessScripts,
   restartProcess,
@@ -39,6 +40,7 @@ export function ProcessSheet() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const [scriptsInfo, setScriptsInfo] = useState<ProcessScriptsResponse | null>(null);
+  const [detectedPorts, setDetectedPorts] = useState<number[]>([]);
   const [customCmd, setCustomCmd] = useState("");
   const [starting, setStarting] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -66,29 +68,59 @@ export function ProcessSheet() {
     };
   }, [open, activeProject]);
 
-  // Poll processes every 3s while sheet is visible
+  // Poll processes and active listening ports every 3s while sheet is visible
   useEffect(() => {
     if (!open) return;
-    void refreshProcesses();
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    const poll = () => {
       void refreshProcesses();
-    }, 3000);
-    return () => window.clearInterval(timer);
+      void fetchPreviewPorts()
+        .then((ports) => {
+          if (!cancelled) setDetectedPorts(ports);
+        })
+        .catch(() => {
+          // keep previous list on transient blip
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [open, refreshProcesses]);
 
   if (!open) return null;
 
   const runningProcs = processes.filter((p) => p.status === "running");
   const totalRamMiB = Math.round(runningProcs.reduce((sum, p) => sum + (p.rssMiB || 0), 0));
+  const managedRunningPorts = new Set<number>();
+  for (const proc of runningProcs) {
+    for (const port of proc.detectedPorts) {
+      managedRunningPorts.add(port);
+    }
+  }
+  const externalPorts = detectedPorts.filter((port) => !managedRunningPorts.has(port));
+
+  const confirmProcessStarted = async (proc: ManagedProcessInfo) => {
+    setExpandedId(proc.id);
+    await new Promise((resolve) => window.setTimeout(resolve, 500));
+    await refreshProcesses();
+    const latest = useIdeStore.getState().processes.find((p) => p.id === proc.id) ?? proc;
+    if (latest.status === "running") {
+      showToast("ok", `Started ${latest.label}`);
+    } else {
+      const exitSuffix = latest.exitCode !== null ? ` (exit ${latest.exitCode})` : "";
+      showToast("err", `${latest.label} exited immediately${exitSuffix}`);
+    }
+  };
 
   const handleStartScript = async (scriptName: string) => {
     if (!activeProject || starting) return;
     setStarting(`script:${scriptName}`);
     try {
       const proc = await startProcess({ project: activeProject.name, script: scriptName });
-      await refreshProcesses();
-      setExpandedId(proc.id);
-      showToast("ok", `Started ${proc.label}`);
+      await confirmProcessStarted(proc);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Failed to start script");
     } finally {
@@ -101,9 +133,7 @@ export function ProcessSheet() {
     setStarting(`cmd:${label}`);
     try {
       const proc = await startProcess({ project: activeProject.name, command, label });
-      await refreshProcesses();
-      setExpandedId(proc.id);
-      showToast("ok", `Started ${proc.label}`);
+      await confirmProcessStarted(proc);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Failed to start command");
     } finally {
@@ -118,9 +148,7 @@ export function ProcessSheet() {
     try {
       const proc = await startProcess({ project: activeProject.name, command: trimmed });
       setCustomCmd("");
-      await refreshProcesses();
-      setExpandedId(proc.id);
-      showToast("ok", `Started ${proc.label}`);
+      await confirmProcessStarted(proc);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Failed to start command");
     } finally {
@@ -210,7 +238,10 @@ export function ProcessSheet() {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => void refreshProcesses()}
+              onClick={() => {
+                void refreshProcesses();
+                void fetchPreviewPorts().then(setDetectedPorts).catch(() => {});
+              }}
               className="h-8 w-8 rounded-lg bg-canvas border border-line text-ink-muted hover:text-ink flex items-center justify-center"
               aria-label="Refresh processes"
             >
@@ -304,6 +335,43 @@ export function ProcessSheet() {
                   <Play className="w-3.5 h-3.5" />
                   Run
                 </button>
+              </div>
+            </section>
+          )}
+
+          {/* Detected External Active Ports */}
+          {externalPorts.length > 0 && (
+            <section className="space-y-2" data-testid="detected-active-ports">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-dim">
+                Detected Active Ports
+              </div>
+              <div className="space-y-1.5">
+                {externalPorts.map((port) => (
+                  <div
+                    key={port}
+                    data-testid={`detected-port-row-${port}`}
+                    className="rounded-xl bg-elevated border border-line px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-ok shrink-0" />
+                      <span className="text-[12.5px] font-mono font-semibold text-ink">
+                        :{port}
+                      </span>
+                      <span className="text-[11px] text-ink-muted truncate">
+                        Running outside manager
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openPreviewForPort(port)}
+                      data-testid={`detected-port-preview-${port}`}
+                      className="h-8 px-2.5 rounded-lg bg-ok/15 border border-ok/35 text-ok text-[11.5px] font-semibold hover:bg-ok/25 flex items-center gap-1 shrink-0"
+                    >
+                      <Globe className="w-3.5 h-3.5 shrink-0" />
+                      Preview
+                    </button>
+                  </div>
+                ))}
               </div>
             </section>
           )}

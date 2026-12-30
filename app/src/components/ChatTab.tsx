@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Cpu,
   FileText,
   MessageSquare,
   MessageSquarePlus,
@@ -23,15 +24,48 @@ import {
 } from "lucide-react";
 import {
   classifyPermissionActions,
+  deriveChatTitle,
   deriveSessionView,
+  isGenericChatTitle,
   mergePendingPermissions,
   type PermissionActionButton,
   type ToolCallItem,
 } from "../lib/events.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
-import type { CheckpointRecord, PermissionRequestPayload } from "../types.ts";
+import type { ActiveModelInfo, CheckpointRecord, PermissionRequestPayload } from "../types.ts";
 import { RewindSheet } from "./RewindSheet.tsx";
 import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
+
+export function ModelEffortPill({
+  model,
+  onClick,
+}: {
+  model: ActiveModelInfo | null | undefined;
+  onClick: () => void;
+}) {
+  const familyLabel = model?.family?.trim() || model?.label?.trim() || "Default model";
+  const effort = model?.effort?.trim() || null;
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-testid="chat-model-pill"
+      aria-label={`Active model ${familyLabel}${effort ? `, ${effort} effort` : ""}. Tap to change.`}
+      className="h-6 max-w-full px-2 rounded-full bg-canvas border border-line hover:border-accent/45 text-[11px] text-ink-muted hover:text-ink inline-flex items-center gap-1.5 min-w-0 transition-colors"
+    >
+      <Cpu className="w-3 h-3 text-accent shrink-0" />
+      <span className="truncate font-medium text-ink/90">{familyLabel}</span>
+      {effort && (
+        <>
+          <span className="text-ink-dim shrink-0">·</span>
+          <span className="text-accent font-medium shrink-0">{effort}</span>
+        </>
+      )}
+      <ChevronDown className="w-3 h-3 text-ink-dim shrink-0" />
+    </button>
+  );
+}
 
 export function formatSessionTitle(title: string | null | undefined): string {
   const trimmed = title?.trim();
@@ -113,6 +147,8 @@ export function ChatTab() {
   const syncSessionState = useIdeStore((s) => s.syncSessionState);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
   const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
+  const setConfigSheetOpen = useIdeStore((s) => s.setConfigSheetOpen);
+  const activeModel = useIdeStore((s) => s.activeModel);
   const openFile = useIdeStore((s) => s.openFile);
   const openPreviewForPort = useIdeStore((s) => s.openPreviewForPort);
   const rewindSession = useIdeStore((s) => s.rewindSession);
@@ -140,6 +176,17 @@ export function ChatTab() {
   }, [chatsSheetOpen]);
 
   const view = useMemo(() => deriveSessionView(events), [events]);
+  const activeSessionDisplayTitle = useMemo(() => {
+    if (!isGenericChatTitle(activeSession?.title)) {
+      return formatSessionTitle(activeSession?.title);
+    }
+    const firstUser = view.items.find((item) => item.kind === "user");
+    if (firstUser && firstUser.kind === "user") {
+      const derived = deriveChatTitle(firstUser.text);
+      if (derived) return derived;
+    }
+    return "New Chat";
+  }, [activeSession?.title, view.items]);
   // When bridge snapshot is authoritative (replay_complete / GET /api/sessions/:id),
   // never filter live server pendingPermissions against historical resolvedIds from prior restarts.
   const pendingPermissions = useMemo(
@@ -218,7 +265,7 @@ export function ChatTab() {
             >
               <MessageSquare className="w-3.5 h-3.5 text-accent shrink-0" />
               <span className="text-[12px] font-medium text-[#eef2f8] truncate">
-                {formatSessionTitle(activeSession?.title)}
+                {activeSessionDisplayTitle}
               </span>
               <ChevronDown className="w-3.5 h-3.5 text-[#6c7d97] shrink-0" />
             </button>
@@ -529,6 +576,13 @@ export function ChatTab() {
 
       {/* Bottom Composer */}
       <div className="shrink-0 px-2.5 py-2 bg-surface border-t border-line">
+        <div className="mb-1.5 flex items-center justify-between gap-2 min-w-0">
+          <ModelEffortPill
+            model={activeModel}
+            onClick={() => setConfigSheetOpen(true, "model")}
+          />
+        </div>
+
         {codeContext && (
           <div
             data-testid="composer-context-chip"

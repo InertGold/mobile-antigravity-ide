@@ -1,5 +1,137 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { childEnvWithoutPort, redactSensitive } from "../config.ts";
-import type { UsageResponse } from "../types.ts";
+import type { ActiveModelInfo, ModelOption, UsageResponse } from "../types.ts";
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "None",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+function normalizeEffortLabel(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (!cleaned) return null;
+  if (cleaned === "extrahigh" || cleaned === "xhigh") return "Extra High";
+  return EFFORT_LABELS[cleaned] ?? raw.trim();
+}
+
+/**
+ * Splits an `agy` model ID/label (e.g. `gemini-helium-high` / `Gemini Helium (High)`)
+ * into family + human-readable effort without fabricating missing values.
+ */
+export function parseModelDisplay(
+  rawId: string | null | undefined,
+  rawLabel?: string | null,
+  rawEffort?: string | null
+): ActiveModelInfo {
+  const id = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
+  const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : null;
+
+  if (!id && !label) {
+    return {
+      id: null,
+      label: "Default model",
+      family: null,
+      effort: normalizeEffortLabel(rawEffort),
+    };
+  }
+
+  let family: string | null = null;
+  let effort = normalizeEffortLabel(rawEffort);
+
+  const labelToParse = label ?? id!;
+  const parenMatch = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(labelToParse);
+  if (parenMatch?.[1] && parenMatch[2]) {
+    family = parenMatch[1].trim();
+    if (!effort) effort = normalizeEffortLabel(parenMatch[2]);
+  } else if (label) {
+    family = label;
+  }
+
+  if (id) {
+    const idEffortMatch = /-(none|low|medium|high|xhigh|max)$/i.exec(id);
+    if (idEffortMatch?.[1]) {
+      if (!effort) effort = normalizeEffortLabel(idEffortMatch[1]);
+      if (!family) {
+        const stem = id.slice(0, idEffortMatch.index).replace(/-/g, " ");
+        family = stem.replace(/\b\w/g, (ch) => ch.toUpperCase());
+      }
+    }
+  }
+
+  const displayLabel = label ?? (family && effort ? `${family} (${effort})` : family ?? id!);
+  return {
+    id,
+    label: displayLabel,
+    family: family ?? displayLabel,
+    effort,
+  };
+}
+
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const results: ModelOption[] = [];
+  const seen = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^fetching\b/i.test(trimmed) || /^available\b/i.test(trimmed)) continue;
+    const parts = trimmed.split(/\t+/);
+    const id = parts[0]?.trim() ?? "";
+    if (!id || !/^[a-zA-Z0-9._:-]+$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const rawName = parts.slice(1).join(" ").trim() || id;
+    const parsed = parseModelDisplay(id, rawName);
+    results.push({
+      id,
+      name: parsed.label,
+      family: parsed.family ?? parsed.label,
+      effort: parsed.effort,
+    });
+  }
+  return results;
+}
+
+/**
+ * Safely reads only model/effort keys from local agy settings.json if present.
+ * Never returns or logs tokens, keys, emails, or arbitrary config fields.
+ */
+export function readConfiguredModelFromSettings(homeDir?: string): ActiveModelInfo | null {
+  const home = homeDir || process.env.HOME || homedir();
+  const candidates = [
+    join(home, ".gemini", "antigravity-cli", "settings.json"),
+    join(home, ".gemini", "settings.json"),
+    join(home, ".gemini", "config", "config.json"),
+  ];
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) continue;
+    try {
+      const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+      const modelVal = raw.model;
+      if (typeof modelVal === "string" && modelVal.trim()) {
+        const effortVal = typeof raw.effort === "string" ? raw.effort : null;
+        return parseModelDisplay(modelVal, null, effortVal);
+      }
+      if (modelVal && typeof modelVal === "object" && !Array.isArray(modelVal)) {
+        const m = modelVal as Record<string, unknown>;
+        const id = typeof m.id === "string" ? m.id : null;
+        const name = typeof m.name === "string" ? m.name : typeof m.label === "string" ? m.label : null;
+        const effort = typeof m.effort === "string" ? m.effort : typeof raw.effort === "string" ? raw.effort : null;
+        if (id || name) {
+          return parseModelDisplay(id, name, effort);
+        }
+      }
+    } catch {
+      // Ignore unreadable/malformed settings file
+    }
+  }
+  return null;
+}
 
 export interface AgyCliServiceOptions {
   agyBin: string;
@@ -71,6 +203,9 @@ export class AgyCliService {
   private usageCache: UsageCacheEntry | null = null;
   private usageInFlight: Promise<UsageResponse> | null = null;
   private usageGeneration = 0;
+
+  private modelsCache: { value: ModelOption[]; expiresAtMs: number } | null = null;
+  private modelsInFlight: Promise<ModelOption[]> | null = null;
 
   constructor(options: AgyCliServiceOptions) {
     this.agyBin = options.agyBin;
@@ -216,6 +351,45 @@ export class AgyCliService {
     } finally {
       if (this.usageInFlight === task) {
         this.usageInFlight = null;
+      }
+    }
+  }
+
+  async listModels(): Promise<ModelOption[]> {
+    const now = Date.now();
+    if (this.modelsCache && now < this.modelsCache.expiresAtMs) {
+      return this.modelsCache.value;
+    }
+    if (this.modelsInFlight) {
+      return this.modelsInFlight;
+    }
+
+    const task = (async () => {
+      try {
+        const { exitCode, stdout } = await runCommandWithTimeout(
+          [this.agyBin, "models"],
+          Math.min(this.commandTimeoutMs, 15_000)
+        );
+        if (exitCode !== 0) {
+          return this.modelsCache?.value ?? [];
+        }
+        const parsed = parseAgyModelsOutput(stdout);
+        this.modelsCache = {
+          value: parsed,
+          expiresAtMs: Date.now() + 5 * 60_000,
+        };
+        return parsed;
+      } catch {
+        return this.modelsCache?.value ?? [];
+      }
+    })();
+
+    this.modelsInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.modelsInFlight === task) {
+        this.modelsInFlight = null;
       }
     }
   }

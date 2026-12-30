@@ -10,6 +10,7 @@ import {
   fetchFiles,
   fetchGitStatus,
   fetchHealth,
+  fetchModels,
   fetchProcesses,
   fetchProjects,
   fetchSessionEvents,
@@ -26,6 +27,7 @@ import {
   rewindToCheckpoint,
   saveFile,
   sendKeepalive,
+  setSessionModel,
 } from "../lib/api.ts";
 import {
   getCachedFile,
@@ -42,14 +44,17 @@ import {
   setStoredActiveProjectId,
   setStoredActiveSessionId,
 } from "../lib/cache.ts";
-import { normalizePermissionRequest } from "../lib/events.ts";
+import { deriveChatTitle, isGenericChatTitle, normalizePermissionRequest } from "../lib/events.ts";
 import type {
+  ActiveModelInfo,
   BridgeEvent,
   CodeContextChip,
+  ConfigTabId,
   DiffSubTab,
   FileEntry,
   GitStatusResponse,
   ManagedProcessInfo,
+  ModelOption,
   PermissionRequestPayload,
   ProjectRecord,
   SessionRecord,
@@ -97,7 +102,14 @@ interface IdeState {
   setProcessSheetOpen: (open: boolean, focusId?: string | null) => void;
   refreshProcesses: () => Promise<void>;
   configSheetOpen: boolean;
-  setConfigSheetOpen: (open: boolean) => void;
+  configSheetTab: ConfigTabId;
+  setConfigSheetOpen: (open: boolean, tab?: ConfigTabId) => void;
+  activeModel: ActiveModelInfo | null;
+  availableModels: ModelOption[];
+  modelsLoading: boolean;
+  modelSwitching: boolean;
+  refreshModels: (sessionId?: string) => Promise<void>;
+  selectModel: (modelId: string) => Promise<boolean>;
   artifactsOpen: boolean;
   setArtifactsOpen: (open: boolean) => void;
   deleteProjectTarget: ProjectRecord | null;
@@ -311,9 +323,34 @@ function connectWsForSession(
           const merged = mergeEventsDedup(prev.events, prev.eventIdSet, [incoming]);
           let nextStatus = prev.sessionStatus;
           let nextPending = prev.serverPendingPermissions;
+          let nextSessions = prev.sessions;
+          let nextActiveModel = prev.activeModel;
           if (frame.type === "session_status") {
             const p = frame.payload as { status?: SessionStatus } | null;
             if (p?.status) nextStatus = p.status;
+          } else if (frame.type === "session_title_updated") {
+            const p = frame.payload as { title?: string } | null;
+            if (typeof p?.title === "string" && p.title.trim()) {
+              nextSessions = prev.sessions.map((s) =>
+                s.id === frame.session_id ? { ...s, title: p.title!.trim() } : s
+              );
+            }
+          } else if (frame.type === "session_info_update") {
+            const p = frame.payload as { title?: string; update?: { title?: string } } | null;
+            const title =
+              (typeof p?.title === "string" && p.title.trim()) ||
+              (typeof p?.update?.title === "string" && p.update.title.trim()) ||
+              "";
+            if (title) {
+              nextSessions = prev.sessions.map((s) =>
+                s.id === frame.session_id ? { ...s, title } : s
+              );
+            }
+          } else if (frame.type === "session_model_update") {
+            const p = frame.payload as { model?: ActiveModelInfo | null } | null;
+            if (p?.model && typeof p.model.label === "string") {
+              nextActiveModel = p.model;
+            }
           } else if (frame.type === "session/request_permission") {
             const parsed = normalizePermissionRequest(frame.payload, frame.session_id);
             if (parsed) {
@@ -343,6 +380,8 @@ function connectWsForSession(
             eventIdSet: merged.eventIdSet,
             lastEventId: nextLast,
             sessionStatus: nextStatus,
+            sessions: nextSessions,
+            activeModel: nextActiveModel,
             serverPendingPermissions: nextPending,
             pendingCountOverride: nextPending.length,
           };
@@ -402,6 +441,7 @@ function connectWsForSession(
             serverPendingAuthoritative: Array.isArray(frame.pendingPermissions),
             pendingCountOverride: replayedPending.length || frame.pendingPermissionRequestIds.length,
             permissionSyncError: null,
+            ...(frame.model ? { activeModel: frame.model } : {}),
           };
         });
         if (needsResync) {
@@ -504,7 +544,56 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     }
   },
   configSheetOpen: false,
-  setConfigSheetOpen: (configSheetOpen) => set({ configSheetOpen }),
+  configSheetTab: "env",
+  setConfigSheetOpen: (configSheetOpen, tab) =>
+    set((s) => ({
+      configSheetOpen,
+      configSheetTab: tab ?? (configSheetOpen ? "env" : s.configSheetTab),
+    })),
+  activeModel: null,
+  availableModels: [],
+  modelsLoading: false,
+  modelSwitching: false,
+  refreshModels: async (sessionIdOverride) => {
+    const sid = sessionIdOverride ?? get().activeSessionId ?? undefined;
+    set({ modelsLoading: true });
+    try {
+      const res = await fetchModels(sid);
+      set((s) => ({
+        availableModels: Array.isArray(res.models) ? res.models : s.availableModels,
+        activeModel: res.activeModel ?? s.activeModel,
+        modelsLoading: false,
+      }));
+    } catch {
+      set({ modelsLoading: false });
+    }
+  },
+  selectModel: async (modelId) => {
+    let sessionId = get().activeSessionId;
+    const projectId = get().activeProjectId;
+    if (!sessionId && projectId) {
+      await get().startNewSession(projectId);
+      sessionId = get().activeSessionId;
+    }
+    if (!sessionId) {
+      get().showToast("err", "Open or start a chat session first to switch models.");
+      return false;
+    }
+    set({ modelSwitching: true });
+    try {
+      const res = await setSessionModel(sessionId, modelId);
+      set({ activeModel: res.model, modelSwitching: false });
+      get().showToast(
+        "ok",
+        `Model set to ${res.model.family || res.model.label}${res.model.effort ? ` (${res.model.effort})` : ""}`
+      );
+      return true;
+    } catch (err) {
+      set({ modelSwitching: false });
+      get().showToast("err", err instanceof Error ? err.message : "Failed to switch model");
+      return false;
+    }
+  },
   artifactsOpen: false,
   setArtifactsOpen: (artifactsOpen) => set({ artifactsOpen }),
   deleteProjectTarget: null,
@@ -594,6 +683,14 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         serverPendingAuthoritative: true,
         pendingCountOverride: normalizedPending.length,
         permissionSyncError: null,
+        ...(snapshot.model ? { activeModel: snapshot.model } : {}),
+        ...(snapshot.session?.title
+          ? {
+              sessions: get().sessions.map((s) =>
+                s.id === sessionId ? { ...s, title: snapshot.session.title } : s
+              ),
+            }
+          : {}),
       });
 
       if (options?.manual && normalizedPending.length === 0) {
@@ -648,6 +745,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     if (healthy) {
       void get().refreshUsage();
       void get().refreshProcesses();
+      void get().refreshModels();
     }
 
     try {
@@ -1222,6 +1320,14 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         permissionSyncError: null,
         pendingCountOverride: snapshotPending.length,
         sessionBusy: false,
+        ...(snapshot?.model ? { activeModel: snapshot.model } : {}),
+        ...(snapshot?.session?.title
+          ? {
+              sessions: get().sessions.map((s) =>
+                s.id === sessionId ? { ...s, title: snapshot.session.title } : s
+              ),
+            }
+          : {}),
       });
       void setLastEventId(sessionId, merged.maxId);
 
@@ -1287,7 +1393,18 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       : rawText;
 
     wsInstance.send(JSON.stringify({ type: "prompt", text: composed }));
-    set({ composerText: "", codeContext: null });
+    const optimisticTitle = deriveChatTitle(rawText || composed);
+    set((s) => ({
+      composerText: "",
+      codeContext: null,
+      sessions: optimisticTitle
+        ? s.sessions.map((sess) =>
+            sess.id === sessionId && isGenericChatTitle(sess.title)
+              ? { ...sess, title: optimisticTitle, updated_at: Date.now() }
+              : sess
+          )
+        : s.sessions,
+    }));
   },
 
   sendPermissionResponse: (requestId, optionId) => {

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   Code2,
+  Cpu,
   Eye,
   EyeOff,
   FileCode2,
@@ -42,6 +44,7 @@ const ENV_FILES: AllowedEnvFile[] = [".env", ".env.local", ".env.example"];
 
 export function ConfigSheet() {
   const open = useIdeStore((s) => s.configSheetOpen);
+  const configSheetTab = useIdeStore((s) => s.configSheetTab);
   const setOpen = useIdeStore((s) => s.setConfigSheetOpen);
   const setAuthModalOpen = useIdeStore((s) => s.setAuthModalOpen);
   const authenticated = useIdeStore((s) => s.authenticated);
@@ -49,7 +52,13 @@ export function ConfigSheet() {
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
-  const [tab, setTab] = useState<ConfigTabId>("env");
+  const [tab, setTab] = useState<ConfigTabId>(configSheetTab);
+
+  useEffect(() => {
+    if (open) {
+      setTab(configSheetTab);
+    }
+  }, [open, configSheetTab]);
 
   if (!open) return null;
 
@@ -110,11 +119,12 @@ export function ConfigSheet() {
           </div>
         </div>
 
-        {/* 4-Tab Segmented Switch */}
-        <div className="shrink-0 px-3 py-2 border-b border-line bg-surface">
-          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-xl bg-canvas border border-line">
+        {/* 5-Tab Segmented Switch */}
+        <div className="shrink-0 px-2.5 py-2 border-b border-line bg-surface">
+          <div className="grid grid-cols-5 gap-0.5 p-0.5 rounded-xl bg-canvas border border-line">
             {(
               [
+                { id: "model", label: "Model", icon: Cpu },
                 { id: "env", label: ".env", icon: KeyRound },
                 { id: "rules", label: "Rules", icon: FileCode2 },
                 { id: "skills", label: "Skills", icon: Sparkles },
@@ -129,11 +139,11 @@ export function ConfigSheet() {
                   type="button"
                   data-testid={`config-tab-${item.id}`}
                   onClick={() => setTab(item.id)}
-                  className={`h-8 rounded-lg flex items-center justify-center gap-1 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+                  className={`h-8 rounded-lg flex items-center justify-center gap-1 text-[10.5px] font-medium transition-colors whitespace-nowrap px-1 ${
                     active ? "bg-elevated text-ink shadow-sm" : "text-ink-muted hover:text-ink"
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <Icon className="w-3 h-3 shrink-0" />
                   {item.label}
                 </button>
               );
@@ -143,11 +153,111 @@ export function ConfigSheet() {
 
         {/* Active Panel */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {tab === "model" && <ModelTab onSelected={() => setOpen(false)} />}
           {tab === "env" && <EnvTab projectName={activeProject?.name ?? null} />}
           {tab === "rules" && <RulesTab projectName={activeProject?.name ?? null} />}
           {tab === "skills" && <SkillsTab projectName={activeProject?.name ?? null} />}
           {tab === "mcp" && <McpTab />}
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ==================== MODEL TAB ====================
+
+function ModelTab({ onSelected }: { onSelected: () => void }) {
+  const activeModel = useIdeStore((s) => s.activeModel);
+  const availableModels = useIdeStore((s) => s.availableModels);
+  const modelsLoading = useIdeStore((s) => s.modelsLoading);
+  const modelSwitching = useIdeStore((s) => s.modelSwitching);
+  const refreshModels = useIdeStore((s) => s.refreshModels);
+  const selectModel = useIdeStore((s) => s.selectModel);
+
+  useEffect(() => {
+    void refreshModels();
+  }, [refreshModels]);
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
+      <div className="shrink-0 px-3 py-2 border-b border-line flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-dim">
+            Active Model
+          </div>
+          <div className="text-[12.5px] font-medium text-ink truncate">
+            {activeModel?.family || activeModel?.label || "Default model"}
+            {activeModel?.effort ? (
+              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-semibold align-middle">
+                {activeModel.effort}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshModels()}
+          className="h-8 w-8 rounded-lg bg-canvas border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0"
+          aria-label="Refresh models"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${modelsLoading ? "animate-spin" : ""}`} />
+        </button>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-1.5">
+        {modelsLoading && availableModels.length === 0 ? (
+          <div className="rounded-xl bg-canvas/70 border border-line px-4 py-6 text-center text-[12px] text-ink-muted">
+            Loading available models…
+          </div>
+        ) : availableModels.length === 0 ? (
+          <div className="rounded-xl bg-canvas/70 border border-line px-4 py-6 text-center text-[12px] text-ink-muted">
+            No model list reported by Antigravity yet. Using default model.
+          </div>
+        ) : (
+          availableModels.map((model) => {
+            const isActive =
+              Boolean(activeModel?.id && activeModel.id === model.id) ||
+              (!activeModel?.id && activeModel?.label === model.name);
+            return (
+              <button
+                key={model.id}
+                type="button"
+                disabled={modelSwitching}
+                data-testid={`model-option-${model.id}`}
+                onClick={async () => {
+                  const ok = await selectModel(model.id);
+                  if (ok) onSelected();
+                }}
+                className={`w-full min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors disabled:opacity-50 ${
+                  isActive
+                    ? "bg-[#121926] border-accent/50 text-ink"
+                    : "bg-elevated border-line hover:border-line-strong text-ink"
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[13px] font-medium truncate">{model.family}</span>
+                    {model.effort && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${
+                          isActive
+                            ? "bg-accent/20 text-accent"
+                            : "bg-canvas border border-line text-ink-muted"
+                        }`}
+                      >
+                        {model.effort}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] font-mono text-ink-dim truncate mt-0.5">
+                    {model.id}
+                  </div>
+                </div>
+                {isActive && <Check className="w-4 h-4 text-accent shrink-0" />}
+              </button>
+            );
+          })
+        )}
       </div>
     </div>
   );

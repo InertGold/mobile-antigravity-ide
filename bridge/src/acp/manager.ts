@@ -1,12 +1,15 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { parseModelDisplay, readConfiguredModelFromSettings } from "../cli/agy-cli.ts";
 import { childEnvWithoutPort, redactSensitive, type BridgeConfig } from "../config.ts";
-import type { EventStore } from "../db/store.ts";
+import { deriveChatTitle, isGenericChatTitle, type EventStore } from "../db/store.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
 import type { ShadowCheckpointManager } from "../git/checkpoints.ts";
 import type {
+  ActiveModelInfo,
   BridgeEvent,
+  ModelOption,
   PermissionRequestPayload,
   PermissionResolvedPayload,
   SessionRecord,
@@ -50,6 +53,8 @@ interface ManagedSession {
   circuitOpenUntilMs: number;
   lastToolCalls: Map<string, Record<string, unknown>>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
+  activeModel: ActiveModelInfo;
+  availableModels: ModelOption[];
   resolveShutdown: () => void;
   connectionPromise: Promise<void>;
   closing: boolean;
@@ -214,6 +219,100 @@ function extractPermissionToolSummary(
   return { toolCallId, title, command, isDaemon, mergedToolCall };
 }
 
+function extractModelMetadata(
+  response: unknown
+): { activeModel: ActiveModelInfo | null; availableModels: ModelOption[] } {
+  const root = asRecord(response);
+  if (!root) return { activeModel: null, availableModels: [] };
+
+  const availableModels: ModelOption[] = [];
+  const seen = new Set<string>();
+  let currentModelId: string | null = null;
+  let currentModelLabel: string | null = null;
+  let currentEffort: string | null = null;
+
+  const modelsObj = asRecord(root.models);
+  if (modelsObj) {
+    if (typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId.trim()) {
+      currentModelId = modelsObj.currentModelId.trim();
+    }
+    const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
+    for (const item of rawList) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const id =
+        (typeof rec.modelId === "string" && rec.modelId.trim()) ||
+        (typeof rec.id === "string" && rec.id.trim()) ||
+        "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const rawName =
+        (typeof rec.name === "string" && rec.name.trim()) || id;
+      const parsed = parseModelDisplay(id, rawName);
+      availableModels.push({
+        id,
+        name: parsed.label,
+        family: parsed.family ?? parsed.label,
+        effort: parsed.effort,
+      });
+      if (currentModelId && id === currentModelId) {
+        currentModelLabel = parsed.label;
+      }
+    }
+  }
+
+  const configOptions = Array.isArray(root.configOptions) ? root.configOptions : [];
+  for (const rawOpt of configOptions) {
+    const opt = asRecord(rawOpt);
+    if (!opt) continue;
+    const cat = typeof opt.category === "string" ? opt.category.toLowerCase() : "";
+    const optId = typeof opt.id === "string" ? opt.id.toLowerCase() : "";
+    const currentVal = typeof opt.currentValue === "string" ? opt.currentValue.trim() : "";
+
+    if (cat === "model" || optId === "model") {
+      if (currentVal && !currentModelId) currentModelId = currentVal;
+      const opts = Array.isArray(opt.options) ? opt.options : [];
+      for (const choice of opts) {
+        const cRec = asRecord(choice);
+        if (!cRec) continue;
+        const val = typeof cRec.value === "string" ? cRec.value.trim() : "";
+        if (!val || seen.has(val)) continue;
+        seen.add(val);
+        const name = typeof cRec.name === "string" && cRec.name.trim() ? cRec.name.trim() : val;
+        const parsed = parseModelDisplay(val, name);
+        availableModels.push({
+          id: val,
+          name: parsed.label,
+          family: parsed.family ?? parsed.label,
+          effort: parsed.effort,
+        });
+        if (currentModelId && val === currentModelId && !currentModelLabel) {
+          currentModelLabel = parsed.label;
+        }
+      }
+    } else if (
+      cat === "thought_level" ||
+      optId === "effort" ||
+      optId === "thought_level" ||
+      optId === "reasoning_effort"
+    ) {
+      if (currentVal) currentEffort = currentVal;
+    }
+  }
+
+  if (currentModelId && !currentModelLabel) {
+    const match = availableModels.find((m) => m.id === currentModelId);
+    if (match) currentModelLabel = match.name;
+  }
+
+  const activeModel =
+    currentModelId || currentModelLabel || currentEffort
+      ? parseModelDisplay(currentModelId, currentModelLabel, currentEffort)
+      : null;
+
+  return { activeModel, availableModels };
+}
+
 function safeCloneForEvent(value: unknown): unknown {
   try {
     return JSON.parse(JSON.stringify(value));
@@ -287,6 +386,8 @@ function spawnAgyAcp(agyBin: string, cwd: string): SpawnedStream {
 export class AcpSessionManager {
   private readonly managed = new Map<string, ManagedSession>();
   private readonly connecting = new Map<string, Promise<ManagedSession>>();
+  private lastKnownModel: ActiveModelInfo | null = null;
+  private lastAvailableModels: ModelOption[] = [];
 
   constructor(
     private readonly config: BridgeConfig,
@@ -367,6 +468,92 @@ export class AcpSessionManager {
     return Array.from(active.pendingPermissions.values())
       .filter((e) => !e.settled)
       .map((e) => e.payload);
+  }
+
+  getSessionModel(sessionId: string): ActiveModelInfo {
+    const active = this.managed.get(sessionId);
+    if (active) return active.activeModel;
+    if (this.lastKnownModel) return this.lastKnownModel;
+    return readConfiguredModelFromSettings() ?? {
+      id: null,
+      label: "Default model",
+      family: null,
+      effort: null,
+    };
+  }
+
+  getAvailableModels(sessionId?: string): ModelOption[] {
+    if (sessionId) {
+      const active = this.managed.get(sessionId);
+      if (active && active.availableModels.length > 0) {
+        return active.availableModels;
+      }
+    }
+    return this.lastAvailableModels;
+  }
+
+  async setSessionModel(
+    sessionId: string,
+    modelId: string,
+    catalogFallback: ModelOption[] = []
+  ): Promise<ActiveModelInfo> {
+    const trimmed = modelId.trim();
+    if (!trimmed) {
+      throw new BridgeSessionError("INVALID_MODEL", "Model ID is required.", 400);
+    }
+
+    const active = this.managed.get(sessionId);
+    const catalog =
+      (active && active.availableModels.length > 0 ? active.availableModels : null) ??
+      (this.lastAvailableModels.length > 0 ? this.lastAvailableModels : null) ??
+      catalogFallback;
+    const matched = catalog.find((m) => m.id === trimmed);
+    const nextModel = parseModelDisplay(trimmed, matched?.name ?? null);
+
+    if (active && !active.closing) {
+      let applied = false;
+      try {
+        await withTimeout(
+          active.ctx.request("session/set_model" as never, {
+            sessionId: active.acpSessionId,
+            modelId: trimmed,
+          } as never),
+          10_000,
+          "session/set_model"
+        );
+        applied = true;
+      } catch {
+        // Fallback to standard ACP session/set_config_option
+        try {
+          await withTimeout(
+            active.ctx.request("session/set_config_option" as never, {
+              sessionId: active.acpSessionId,
+              configId: "model",
+              value: trimmed,
+            } as never),
+            10_000,
+            "session/set_config_option"
+          );
+          applied = true;
+        } catch (err) {
+          throw new BridgeSessionError(
+            "SET_MODEL_FAILED",
+            redactSensitive(err instanceof Error ? err.message : "Failed to switch model."),
+            502
+          );
+        }
+      }
+      if (applied) {
+        active.activeModel = nextModel;
+      }
+    }
+
+    this.lastKnownModel = nextModel;
+    this.persistAndBroadcast(sessionId, "session_model_update", {
+      sessionId,
+      model: nextModel,
+    });
+    return nextModel;
   }
 
   getStats(): { activeSessions: number; runningTurns: number; childRssBytes: number } {
@@ -458,6 +645,21 @@ export class AcpSessionManager {
           this.store.updateSessionTitle(sessionId, params.update.title);
         }
         const managed = managedRef;
+        if (managed && updateType === "config_option_update") {
+          const meta = extractModelMetadata({ configOptions: (params.update as { configOptions?: unknown }).configOptions });
+          if (meta.availableModels.length > 0) {
+            managed.availableModels = meta.availableModels;
+            this.lastAvailableModels = meta.availableModels;
+          }
+          if (meta.activeModel) {
+            managed.activeModel = meta.activeModel;
+            this.lastKnownModel = meta.activeModel;
+            this.persistAndBroadcast(sessionId, "session_model_update", {
+              sessionId,
+              model: meta.activeModel,
+            });
+          }
+        }
         if (managed && (updateType === "tool_call" || updateType === "tool_call_update")) {
           const upd = asRecord(params.update);
           const tcId = typeof upd?.toolCallId === "string" ? upd.toolCallId : null;
@@ -612,6 +814,7 @@ export class AcpSessionManager {
           );
 
           let acpSessionId: string;
+          let sessionInitResponse: unknown = null;
           if (record.acp_session_id) {
             const resumed = (await withTimeout(
               ctx.request(acp.methods.agent.session.resume, {
@@ -623,6 +826,7 @@ export class AcpSessionManager {
               "session/resume"
             )) as acp.ResumeSessionResponse & { sessionId?: string };
             acpSessionId = typeof resumed.sessionId === "string" ? resumed.sessionId : record.acp_session_id;
+            sessionInitResponse = resumed;
           } else {
             const created = await withTimeout(
               ctx.request(acp.methods.agent.session.new, {
@@ -633,7 +837,25 @@ export class AcpSessionManager {
               "session/new"
             );
             acpSessionId = created.sessionId;
+            sessionInitResponse = created;
             this.store.updateSessionAcpId(sessionId, acpSessionId);
+          }
+
+          const modelMeta = extractModelMetadata(sessionInitResponse);
+          if (modelMeta.availableModels.length > 0) {
+            this.lastAvailableModels = modelMeta.availableModels;
+          }
+          const initialModel =
+            modelMeta.activeModel ??
+            this.lastKnownModel ??
+            readConfiguredModelFromSettings() ?? {
+              id: null,
+              label: "Default model",
+              family: null,
+              effort: null,
+            };
+          if (modelMeta.activeModel) {
+            this.lastKnownModel = modelMeta.activeModel;
           }
 
           const managed: ManagedSession = {
@@ -651,6 +873,8 @@ export class AcpSessionManager {
             circuitOpenUntilMs: 0,
             lastToolCalls: new Map(),
             pendingPermissions: new Map(),
+            activeModel: initialModel,
+            availableModels: modelMeta.availableModels,
             resolveShutdown,
             connectionPromise: Promise.resolve(),
             closing: false,
@@ -784,6 +1008,17 @@ export class AcpSessionManager {
     }
 
     this.persistAndBroadcast(sessionId, "user_prompt", { text });
+    const currentSession = this.store.getSessionById(sessionId);
+    if (isGenericChatTitle(currentSession?.title)) {
+      const autoTitle = deriveChatTitle(text);
+      if (autoTitle) {
+        this.store.updateSessionTitle(sessionId, autoTitle);
+        this.persistAndBroadcast(sessionId, "session_title_updated", {
+          sessionId,
+          title: autoTitle,
+        });
+      }
+    }
     this.setSessionStatus(sessionId, "running");
 
     // Fire turn execution asynchronously so WS message handler stays responsive

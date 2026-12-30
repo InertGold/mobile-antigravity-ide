@@ -49,6 +49,7 @@ import {
   PutRuleRequestSchema,
   PutSkillRequestSchema,
   RenameFileRequestSchema,
+  SetSessionModelRequestSchema,
   StartProcessRequestSchema,
   WsClientMessageSchema,
   type ArtifactRecord,
@@ -283,6 +284,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
   const { config, store, hub, sessions, cli, authFlow, checkpoints, git, processes, configManager } = deps;
   const previewErrors = deps.previewErrors ?? new PreviewErrorBuffer();
   const getBridgePort = deps.getBridgePort ?? (() => config.port);
+  store.backfillGenericSessionTitles();
   const app = new Hono();
 
   app.onError((err, c) => {
@@ -1048,6 +1050,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
   });
 
   app.get("/api/sessions", (c) => {
+    store.backfillGenericSessionTitles();
     const projectId = c.req.query("projectId");
     const list = store.listSessions(projectId || undefined).map((s) => ({
       ...s,
@@ -1057,6 +1060,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
   });
 
   app.get("/api/sessions/:id", (c) => {
+    store.backfillGenericSessionTitles();
     const sessionId = c.req.param("id");
     const session = store.getSessionById(sessionId);
     if (!session) {
@@ -1064,13 +1068,51 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     }
     const status = sessions.getSessionStatus(sessionId);
     const pendingPermissions = sessions.getPendingPermissions(sessionId);
+    const model = sessions.getSessionModel(sessionId);
     const body: SessionStateResponse = {
       session: { ...session, status },
       status,
       latestEventId: store.getLatestEventId(sessionId),
       pendingPermissions,
+      model,
     };
     return c.json(body);
+  });
+
+  app.get("/api/models", async (c) => {
+    const sessionId = c.req.query("sessionId") || undefined;
+    const acpModels = sessions.getAvailableModels(sessionId);
+    const models = acpModels.length > 0 ? acpModels : await cli.listModels();
+    const activeModel = sessionId
+      ? sessions.getSessionModel(sessionId)
+      : sessions.getSessionModel("");
+    return c.json({ activeModel, models });
+  });
+
+  app.put("/api/sessions/:id/model", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SetSessionModelRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const fallbackModels =
+      sessions.getAvailableModels(sessionId).length > 0
+        ? []
+        : await cli.listModels();
+    const model = await sessions.setSessionModel(
+      sessionId,
+      parsed.data.modelId,
+      fallbackModels
+    );
+    return c.json({ ok: true, model });
   });
 
   app.post("/api/sessions", async (c) => {
@@ -1640,13 +1682,15 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
         // Strictly synchronous replay-then-subscribe (zero gaps, zero duplicates)
         // Includes full unresolved permission payloads so reconnects/tab switches never lose prompts.
         const pendingPermissions = sessions.getPendingPermissions(sessionId);
+        const model = sessions.getSessionModel(sessionId);
         hub.replayAndSubscribe(
           sessionId,
           ws,
           lastEventId,
           sessions.getSessionStatus(sessionId),
           pendingPermissions.map((p) => p.requestId),
-          pendingPermissions
+          pendingPermissions,
+          model
         );
       },
       onMessage(evt, ws) {
