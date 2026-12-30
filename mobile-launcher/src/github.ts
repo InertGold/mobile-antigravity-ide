@@ -17,6 +17,7 @@ export interface HttpRequestOptions {
   method: "GET" | "POST";
   headers?: Record<string, string>;
   data?: Record<string, unknown>;
+  cache?: RequestCache;
 }
 
 export interface HttpResponse<T = unknown> {
@@ -161,13 +162,23 @@ let cachedCapacitorHttp:
 
 async function getDefaultHttpClient(): Promise<HttpClient> {
   if (!cachedCapacitorHttp) {
-    const { CapacitorHttp } = await import("@capacitor/core");
+    const { Capacitor, CapacitorHttp } = await import("@capacitor/core");
     cachedCapacitorHttp = async (options: HttpRequestOptions) => {
+      const isNative = Capacitor.isNativePlatform();
+      const headers =
+        isNative && options.cache === "no-store"
+          ? {
+              ...options.headers,
+              "Cache-Control": "no-cache",
+              Pragma: "no-cache",
+            }
+          : options.headers;
       const response = await CapacitorHttp.request({
         url: options.url,
         method: options.method,
-        headers: options.headers,
+        headers,
         data: options.data,
+        webFetchExtra: options.cache ? { cache: options.cache } : undefined,
       });
       return {
         status: response.status,
@@ -312,6 +323,7 @@ async function githubApiRequest<T>(
     method,
     headers: apiHeaders(token, method === "POST" && options.data !== undefined),
     data: options.data,
+    cache: method === "GET" ? "no-store" : undefined,
   });
 
   const payload = parseJsonData<T>(response.data);
@@ -955,12 +967,96 @@ export function buildCodespaceIdeUrl(
   return `https://${safeName}-${safePort}.app.github.dev`;
 }
 
+export const FOREGROUND_STATUS_POLL_INTERVAL_MS = 30_000;
+
 export function isCodespaceRunning(state: string): boolean {
   return state === "Available";
 }
 
 export function isCodespaceTransitioning(state: string): boolean {
   return TRANSITION_STATES.has(state);
+}
+
+/**
+ * True when the 30s foreground status poll should run.
+ * Excludes ShuttingDown, which uses the dedicated 3s waitForCodespaceShutdown loop.
+ */
+export function shouldForegroundPollCodespace(
+  state: string | null | undefined,
+): boolean {
+  if (!state) return false;
+  return (
+    isCodespaceRunning(state) ||
+    (isCodespaceTransitioning(state) && state !== "ShuttingDown")
+  );
+}
+
+export type StopCodespaceOutcome =
+  | { status: "stopped"; codespace: CodespaceSummary }
+  | { status: "already_stopped"; codespace: CodespaceSummary }
+  | { status: "stopping"; codespace: CodespaceSummary }
+  | { status: "not_found"; codespace: null }
+  | {
+      status: "failed";
+      codespace: CodespaceSummary;
+      message: string;
+      errorStatus: number;
+    };
+
+const STOP_CONFLICT_STATUSES = new Set([400, 404, 409, 422]);
+
+export async function stopCodespaceOrRefresh(
+  token: string,
+  name: string,
+  httpClient?: HttpClient,
+): Promise<StopCodespaceOutcome> {
+  assertValidCodespaceName(name);
+  try {
+    const updated = await stopCodespace(token, name, httpClient);
+    if (updated.state === "Shutdown" || updated.state === "Stopped") {
+      return { status: "stopped", codespace: updated };
+    }
+    return { status: "stopping", codespace: updated };
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.isUnauthorized) {
+      throw err;
+    }
+    if (
+      !(err instanceof GitHubApiError) ||
+      !STOP_CONFLICT_STATUSES.has(err.status)
+    ) {
+      throw err;
+    }
+    if (err.status === 404) {
+      return { status: "not_found", codespace: null };
+    }
+
+    let latest: CodespaceSummary;
+    try {
+      latest = await getCodespace(token, name, httpClient);
+    } catch (refreshErr) {
+      if (refreshErr instanceof GitHubApiError && refreshErr.isUnauthorized) {
+        throw refreshErr;
+      }
+      if (refreshErr instanceof GitHubApiError && refreshErr.status === 404) {
+        return { status: "not_found", codespace: null };
+      }
+      throw err;
+    }
+
+    if (latest.state === "Shutdown" || latest.state === "Stopped") {
+      return { status: "already_stopped", codespace: latest };
+    }
+    if (latest.state === "ShuttingDown") {
+      return { status: "stopping", codespace: latest };
+    }
+    return {
+      status: "failed",
+      codespace: latest,
+      message: err.message,
+      errorStatus: err.status,
+    };
+  }
 }
 
 export function isPrimaryCtaDisabledForState(

@@ -2,7 +2,7 @@ export const DEFAULT_GITHUB_CLIENT_ID = "Ov23lihHfcMKO3NsEk3k";
 export const DEFAULT_TARGET_REPO = "InertGold/mobile-antigravity-ide";
 export const DEFAULT_REF = "main";
 export const DEFAULT_CODESPACE_DISPLAY_NAME = "zero-gravity-ide";
-export const DEFAULT_IDLE_TIMEOUT_MINUTES = 15;
+export const DEFAULT_IDLE_TIMEOUT_MINUTES = 60;
 export const IDE_PORT = 8787;
 export const DEVICE_FLOW_SCOPE = "codespace read:user";
 

@@ -2,28 +2,39 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildCodespaceIdeUrl,
+  createCodespace,
   findTargetCodespace,
+  FOREGROUND_STATUS_POLL_INTERVAL_MS,
+  getCodespace,
   getTransitionalCtaLabel,
   GitHubApiError,
   GitHubAuthError,
   isPrimaryCtaDisabledForState,
   isTransientNetworkError,
+  listCodespaces,
   mapCodespaceProgress,
   NETWORK_WAITING_MESSAGE,
   pollDeviceTokenOnce,
   pollForAccessToken,
   requestDeviceCode,
   selectLowestCost2CoreMachine,
+  shouldForegroundPollCodespace,
+  stopCodespaceOrRefresh,
   waitForCodespaceReady,
   waitForCodespaceShutdown,
   type CodespaceSummary,
   type DevicePollStatus,
   type DevicePollTrigger,
   type HttpClient,
+  type HttpRequestOptions,
   type HttpResponse,
   type ShutdownPollTrigger,
 } from "./github.ts";
-import { parseRepoSlug, resolveLauncherConfig } from "./config.ts";
+import {
+  DEFAULT_IDLE_TIMEOUT_MINUTES,
+  parseRepoSlug,
+  resolveLauncherConfig,
+} from "./config.ts";
 
 describe("Device Flow authentication", () => {
   it("requests a device code with scope codespace read:user", async () => {
@@ -740,6 +751,244 @@ describe("ShuttingDown polling and transitional primary CTA helpers", () => {
           },
         }),
       (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+  });
+});
+
+describe("60m idle timeout, no-store status fetches, and resilient stop", () => {
+  it("defaults idle timeout to 60 minutes and sends it when creating a Codespace", async () => {
+    assert.equal(DEFAULT_IDLE_TIMEOUT_MINUTES, 60);
+
+    const requests: HttpRequestOptions[] = [];
+    const mockHttp: HttpClient = async (req) => {
+      requests.push(req);
+      if (req.method === "GET") {
+        return {
+          status: 200,
+          data: {
+            machines: [
+              {
+                name: "basicLinux32gb",
+                cpus: 2,
+                memory_in_bytes: 8e9,
+                storage_in_bytes: 32e9,
+              },
+            ],
+          },
+        };
+      }
+      return {
+        status: 201,
+        data: {
+          name: "zero-gravity-new",
+          state: "Queued",
+          idle_timeout_minutes: 60,
+        },
+      };
+    };
+
+    const created = await createCodespace(
+      "gho_test",
+      "InertGold",
+      "mobile-antigravity-ide",
+      mockHttp,
+    );
+    assert.equal(created.idle_timeout_minutes, 60);
+
+    const createReq = requests.find((r) => r.method === "POST");
+    assert.ok(createReq);
+    assert.equal(createReq.data?.idle_timeout_minutes, 60);
+    assert.equal(createReq.data?.machine, "basicLinux32gb");
+  });
+
+  it("requests cache: no-store without CORS-unsafe Cache-Control headers on status GETs", async () => {
+    const requests: HttpRequestOptions[] = [];
+    const mockHttp: HttpClient = async (req) => {
+      requests.push(req);
+      if (req.url.endsWith("/user/codespaces")) {
+        return { status: 200, data: { codespaces: [] } };
+      }
+      return {
+        status: 200,
+        data: { name: "zero-gravity-box", state: "Shutdown" },
+      };
+    };
+
+    await listCodespaces("gho_test", mockHttp);
+    await getCodespace("gho_test", "zero-gravity-box", mockHttp);
+
+    assert.equal(requests.length, 2);
+    for (const req of requests) {
+      assert.equal(req.method, "GET");
+      assert.equal(req.cache, "no-store");
+      const headerKeys = Object.keys(req.headers ?? {}).map((k) =>
+        k.toLowerCase(),
+      );
+      assert.equal(headerKeys.includes("cache-control"), false);
+      assert.equal(headerKeys.includes("pragma"), false);
+    }
+  });
+
+  it("enables 30s foreground polling only for Available and non-ShuttingDown transitional states", () => {
+    assert.equal(FOREGROUND_STATUS_POLL_INTERVAL_MS, 30_000);
+
+    const pollStates = [
+      "Available",
+      "Starting",
+      "Queued",
+      "Provisioning",
+      "Rebuilding",
+      "Exporting",
+      "Moving",
+      "Updating",
+    ];
+    for (const state of pollStates) {
+      assert.equal(
+        shouldForegroundPollCodespace(state),
+        true,
+        `expected ${state} to poll`,
+      );
+    }
+
+    const idleStates: Array<string | null | undefined> = [
+      null,
+      undefined,
+      "Shutdown",
+      "Stopped",
+      "ShuttingDown",
+      "Unknown",
+      "Failed",
+      "Archived",
+    ];
+    for (const state of idleStates) {
+      assert.equal(
+        shouldForegroundPollCodespace(state),
+        false,
+        `expected ${String(state)} not to poll`,
+      );
+    }
+  });
+
+  it("recovers cleanly when stopping a Codespace that already shut down or was removed", async () => {
+    const stoppedNow = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async (req) => {
+        assert.equal(req.method, "POST");
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "Shutdown" },
+        };
+      },
+    );
+    assert.deepEqual(stoppedNow, {
+      status: "stopped",
+      codespace: { name: "zero-gravity-box", state: "Shutdown" },
+    });
+
+    const alreadyStoppedRequests: HttpRequestOptions[] = [];
+    const alreadyStopped = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async (req) => {
+        alreadyStoppedRequests.push(req);
+        if (req.method === "POST") {
+          return {
+            status: 409,
+            data: { message: "Codespace is already stopped" },
+          };
+        }
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "Shutdown" },
+        };
+      },
+    );
+    assert.deepEqual(alreadyStopped, {
+      status: "already_stopped",
+      codespace: { name: "zero-gravity-box", state: "Shutdown" },
+    });
+    assert.equal(alreadyStoppedRequests.length, 2);
+    assert.equal(alreadyStoppedRequests[1].cache, "no-store");
+
+    const alreadyStopping = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async (req) => {
+        if (req.method === "POST") {
+          return {
+            status: 422,
+            data: { message: "Codespace is shutting down" },
+          };
+        }
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "ShuttingDown" },
+        };
+      },
+    );
+    assert.deepEqual(alreadyStopping, {
+      status: "stopping",
+      codespace: { name: "zero-gravity-box", state: "ShuttingDown" },
+    });
+
+    const deletedOnStop = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async () => ({ status: 404, data: { message: "Not Found" } }),
+    );
+    assert.deepEqual(deletedOnStop, { status: "not_found", codespace: null });
+
+    const deletedOnRefresh = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async (req) => {
+        if (req.method === "POST") {
+          return { status: 400, data: { message: "Bad Request" } };
+        }
+        return { status: 404, data: { message: "Not Found" } };
+      },
+    );
+    assert.deepEqual(deletedOnRefresh, { status: "not_found", codespace: null });
+
+    const stillRunning = await stopCodespaceOrRefresh(
+      "gho_test",
+      "zero-gravity-box",
+      async (req) => {
+        if (req.method === "POST") {
+          return { status: 409, data: { message: "Cannot stop right now" } };
+        }
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "Available" },
+        };
+      },
+    );
+    assert.deepEqual(stillRunning, {
+      status: "failed",
+      codespace: { name: "zero-gravity-box", state: "Available" },
+      message: "Cannot stop right now",
+      errorStatus: 409,
+    });
+
+    await assert.rejects(
+      () =>
+        stopCodespaceOrRefresh("gho_expired", "zero-gravity-box", async () => ({
+          status: 401,
+          data: { message: "Bad credentials" },
+        })),
+      (err: unknown) => err instanceof GitHubApiError && err.isUnauthorized,
+    );
+
+    await assert.rejects(
+      () =>
+        stopCodespaceOrRefresh("gho_test", "zero-gravity-box", async (req) => {
+          if (req.method === "POST") {
+            return { status: 409, data: { message: "Conflict" } };
+          }
+          throw new TypeError("Failed to fetch");
+        }),
+      (err: unknown) => err instanceof GitHubApiError && err.status === 409,
     );
   });
 });

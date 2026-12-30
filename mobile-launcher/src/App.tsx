@@ -32,6 +32,7 @@ import {
   resolveLauncherConfig,
 } from "./config.ts";
 import {
+  FOREGROUND_STATUS_POLL_INTERVAL_MS,
   GitHubApiError,
   GitHubAuthError,
   NETWORK_WAITING_MESSAGE,
@@ -46,8 +47,9 @@ import {
   listCodespaces,
   pollForAccessToken,
   requestDeviceCode,
+  shouldForegroundPollCodespace,
   startCodespace,
-  stopCodespace,
+  stopCodespaceOrRefresh,
   waitForCodespaceReady,
   waitForCodespaceShutdown,
   type CodespaceSummary,
@@ -190,6 +192,9 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [infoNote, setInfoNote] = useState<string | null>(null);
   const [shutdownPollNonce, setShutdownPollNonce] = useState(0);
+  const [isAppForeground, setIsAppForeground] = useState<boolean>(
+    () => !isDocumentHidden(),
+  );
 
   const authAbortRef = useRef<AbortController | null>(null);
   const pollTriggerRef = useRef<DevicePollTrigger | null>(null);
@@ -198,6 +203,19 @@ export function App() {
   const shutdownAbortRef = useRef<AbortController | null>(null);
   const shutdownPollTriggerRef = useRef<ShutdownPollTrigger | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dashboardMutationSeqRef = useRef(0);
+  const refreshInFlightRef = useRef<Promise<CodespaceSummary | null> | null>(
+    null,
+  );
+  const lastAutoRefreshAtRef = useRef(0);
+  const liveStateRef = useRef({
+    screen: "booting" as Screen,
+    token: null as string | null,
+    targetRepoFullName: DEFAULT_TARGET_REPO,
+    hasUser: false,
+    isWorking: false,
+    isStopping: false,
+  });
 
   const activeConfig = useMemo(
     () =>
@@ -223,24 +241,24 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => clearTimersAndControllers, [clearTimersAndControllers]);
-
   useEffect(() => {
-    isAppForegroundRef.current = !isDocumentHidden();
-    return subscribeLifecycleEvents({
-      onBackground: () => {
-        isAppForegroundRef.current = false;
-      },
-      onForeground: () => {
-        isAppForegroundRef.current = true;
-        pollTriggerRef.current?.checkNow({ graceDelayMs: 300 });
-        shutdownPollTriggerRef.current?.checkNow();
-      },
-    });
-  }, []);
+    liveStateRef.current = {
+      screen,
+      token,
+      targetRepoFullName: activeConfig.fullName,
+      hasUser: user !== null,
+      isWorking,
+      isStopping,
+    };
+  }, [activeConfig.fullName, isStopping, isWorking, screen, token, user]);
+
+  useEffect(() => clearTimersAndControllers, [clearTimersAndControllers]);
 
   const handleSignOut = useCallback(
     async (message?: string) => {
+      dashboardMutationSeqRef.current += 1;
+      refreshInFlightRef.current = null;
+      lastAutoRefreshAtRef.current = 0;
       clearTimersAndControllers();
       await removePref(PREF_KEYS.githubToken);
       setToken(null);
@@ -261,36 +279,147 @@ export function App() {
   );
 
   const refreshDashboard = useCallback(
-    async (activeToken: string, targetRepoFullName: string) => {
-      setIsRefreshing(true);
-      try {
-        const [profile, allSpaces] = await Promise.all([
-          fetchGitHubUser(activeToken),
-          listCodespaces(activeToken),
-        ]);
-        setUser(profile);
-        setAvatarFailed(false);
-        const match = findTargetCodespace(allSpaces, targetRepoFullName);
-        setCodespace(match);
-        if (match?.state === "ShuttingDown") {
-          setInfoNote("Workspace stopping to save your free monthly core-hours.");
-          setShutdownPollNonce((prev) => prev + 1);
+    async (
+      activeToken: string,
+      targetRepoFullName: string,
+      options: {
+        includeProfile?: boolean;
+        silent?: boolean;
+        suppressError?: boolean;
+        preserveError?: boolean;
+        minIntervalMs?: number;
+      } = {},
+    ): Promise<CodespaceSummary | null> => {
+      const minIntervalMs = options.minIntervalMs ?? 0;
+      if (minIntervalMs > 0) {
+        if (refreshInFlightRef.current) {
+          return refreshInFlightRef.current;
         }
-        setError(null);
-        return match;
-      } catch (err) {
-        if (err instanceof GitHubApiError && err.isUnauthorized) {
-          await handleSignOut("Your GitHub session expired. Sign in again.");
+        if (Date.now() - lastAutoRefreshAtRef.current < minIntervalMs) {
           return null;
         }
-        setError(formatErrorMessage(err));
-        return null;
-      } finally {
-        setIsRefreshing(false);
       }
+
+      const seq = ++dashboardMutationSeqRef.current;
+      const includeProfile = options.includeProfile ?? true;
+      const silent = options.silent ?? false;
+      const suppressError = options.suppressError ?? silent;
+      lastAutoRefreshAtRef.current = Date.now();
+
+      if (!silent) {
+        setIsRefreshing(true);
+      }
+
+      let task: Promise<CodespaceSummary | null> | null = null;
+      task = (async () => {
+        try {
+          const [profile, allSpaces] = await Promise.all([
+            includeProfile ? fetchGitHubUser(activeToken) : Promise.resolve(null),
+            listCodespaces(activeToken),
+          ]);
+
+          if (seq !== dashboardMutationSeqRef.current) {
+            return null;
+          }
+
+          if (profile) {
+            setUser(profile);
+            setAvatarFailed(false);
+          }
+          const match = findTargetCodespace(allSpaces, targetRepoFullName);
+          setCodespace(match);
+          if (match?.state === "ShuttingDown") {
+            setInfoNote(
+              "Workspace stopping to save your free monthly core-hours.",
+            );
+            setShutdownPollNonce((prev) => prev + 1);
+          } else if (
+            match?.state === "Shutdown" ||
+            match?.state === "Stopped"
+          ) {
+            setInfoNote((prev) =>
+              prev ===
+              "Workspace stopping to save your free monthly core-hours."
+                ? "Workspace stopped. Free monthly core-hours paused."
+                : prev,
+            );
+          } else if (!match || match.state === "Available") {
+            setInfoNote((prev) =>
+              prev &&
+              (prev.startsWith("Workspace stop") ||
+                prev.startsWith("Workspace was already stopped") ||
+                prev.startsWith("Still shutting down on GitHub."))
+                ? null
+                : prev,
+            );
+          }
+          if (!options.preserveError) {
+            setError(null);
+          }
+          return match;
+        } catch (err) {
+          if (seq !== dashboardMutationSeqRef.current) {
+            return null;
+          }
+          if (err instanceof GitHubApiError && err.isUnauthorized) {
+            await handleSignOut("Your GitHub session expired. Sign in again.");
+            return null;
+          }
+          if (!suppressError) {
+            setError(formatErrorMessage(err));
+          }
+          return null;
+        } finally {
+          if (refreshInFlightRef.current === task) {
+            refreshInFlightRef.current = null;
+          }
+          if (!silent) {
+            setIsRefreshing(false);
+          }
+        }
+      })();
+
+      refreshInFlightRef.current = task;
+      return task;
     },
     [handleSignOut],
   );
+
+  useEffect(() => {
+    const initialForeground = !isDocumentHidden();
+    isAppForegroundRef.current = initialForeground;
+    setIsAppForeground(initialForeground);
+
+    return subscribeLifecycleEvents({
+      onBackground: () => {
+        isAppForegroundRef.current = false;
+        setIsAppForeground(false);
+      },
+      onForeground: () => {
+        isAppForegroundRef.current = true;
+        setIsAppForeground(true);
+        pollTriggerRef.current?.checkNow({ graceDelayMs: 300 });
+        if (shutdownPollTriggerRef.current) {
+          shutdownPollTriggerRef.current.checkNow();
+          return;
+        }
+        const live = liveStateRef.current;
+        if (
+          live.screen === "dashboard" &&
+          live.token &&
+          !live.isWorking &&
+          !live.isStopping
+        ) {
+          void refreshDashboard(live.token, live.targetRepoFullName, {
+            includeProfile: !live.hasUser,
+            silent: false,
+            suppressError: true,
+            minIntervalMs: 1000,
+          });
+        }
+      },
+    });
+  }, [refreshDashboard]);
 
   useEffect(() => {
     let cancelled = false;
@@ -525,6 +654,46 @@ export function App() {
     token,
   ]);
 
+  useEffect(() => {
+    if (
+      screen !== "dashboard" ||
+      !token ||
+      !codespace?.name ||
+      !isAppForeground ||
+      isWorking ||
+      isStopping ||
+      !shouldForegroundPollCodespace(codespace.state)
+    ) {
+      return;
+    }
+
+    const timer = setInterval(() => {
+      const live = liveStateRef.current;
+      if (!isAppForegroundRef.current || live.isWorking || live.isStopping) {
+        return;
+      }
+      void refreshDashboard(token, activeConfig.fullName, {
+        includeProfile: !live.hasUser,
+        silent: true,
+        minIntervalMs: 1000,
+      });
+    }, FOREGROUND_STATUS_POLL_INTERVAL_MS);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [
+    activeConfig.fullName,
+    codespace?.name,
+    codespace?.state,
+    isAppForeground,
+    isStopping,
+    isWorking,
+    refreshDashboard,
+    screen,
+    token,
+  ]);
+
   const handleLaunchOrOpen = useCallback(async () => {
     if (
       !token ||
@@ -546,6 +715,7 @@ export function App() {
       return;
     }
 
+    dashboardMutationSeqRef.current += 1;
     wakeAbortRef.current?.abort();
     const controller = new AbortController();
     wakeAbortRef.current = controller;
@@ -560,6 +730,7 @@ export function App() {
         setProgressLabel("Creating Devbox...");
         target = await createCodespace(token, activeConfig.owner, activeConfig.repo);
         if (controller.signal.aborted) return;
+        dashboardMutationSeqRef.current += 1;
         setCodespace(target);
       } else if (
         target.state === "Shutdown" ||
@@ -569,6 +740,7 @@ export function App() {
         setProgressLabel("Waking Devbox...");
         target = await startCodespace(token, target.name);
         if (controller.signal.aborted) return;
+        dashboardMutationSeqRef.current += 1;
         setCodespace(target);
       }
 
@@ -580,12 +752,14 @@ export function App() {
         onProgress: (update) => {
           setProgressLabel(update.label);
           if (update.codespace) {
+            dashboardMutationSeqRef.current += 1;
             setCodespace(update.codespace);
           }
         },
       });
 
       if (controller.signal.aborted) return;
+      dashboardMutationSeqRef.current += 1;
       setCodespace(ready);
       setProgressLabel("Ready");
       await handleOpenIde(ready);
@@ -612,6 +786,7 @@ export function App() {
     codespace,
     handleOpenIde,
     handleSignOut,
+    isStopping,
     isWorking,
     token,
   ]);
@@ -632,6 +807,7 @@ export function App() {
     ) {
       return;
     }
+    dashboardMutationSeqRef.current += 1;
     setError(null);
     setInfoNote(null);
     wakeAbortRef.current?.abort();
@@ -641,13 +817,31 @@ export function App() {
     setIsStopping(true);
 
     try {
-      const updated = await stopCodespace(token, codespace.name);
-      setCodespace(updated);
-      if (updated.state === "Shutdown" || updated.state === "Stopped") {
+      const outcome = await stopCodespaceOrRefresh(token, codespace.name);
+      dashboardMutationSeqRef.current += 1;
+      if (outcome.status === "stopped") {
+        setCodespace(outcome.codespace);
         setInfoNote("Workspace stopped. Free monthly core-hours paused.");
-      } else {
+      } else if (outcome.status === "already_stopped") {
+        setCodespace(outcome.codespace);
+        setInfoNote(
+          "Workspace was already stopped. Free monthly core-hours paused.",
+        );
+      } else if (outcome.status === "stopping") {
+        setCodespace(outcome.codespace);
         setInfoNote("Workspace stopping to save your free monthly core-hours.");
         setShutdownPollNonce((prev) => prev + 1);
+      } else if (outcome.status === "not_found") {
+        setCodespace(null);
+        const refreshed = await refreshDashboard(token, activeConfig.fullName, {
+          includeProfile: false,
+        });
+        if (!refreshed) {
+          setInfoNote("Workspace was already stopped or removed on GitHub.");
+        }
+      } else {
+        setCodespace(outcome.codespace);
+        setError(outcome.message);
       }
     } catch (err) {
       if (err instanceof GitHubApiError && err.isUnauthorized) {
@@ -655,10 +849,15 @@ export function App() {
         return;
       }
       setError(formatErrorMessage(err));
+      await refreshDashboard(token, activeConfig.fullName, {
+        includeProfile: false,
+        silent: true,
+        preserveError: true,
+      });
     } finally {
       setIsStopping(false);
     }
-  }, [codespace, handleSignOut, isStopping, token]);
+  }, [activeConfig.fullName, codespace, handleSignOut, isStopping, refreshDashboard, token]);
 
   const handleSaveAdvanced = useCallback(
     async (event: FormEvent) => {
@@ -849,8 +1048,8 @@ export function App() {
                     Auto-start free cloud Devbox
                   </p>
                   <p className="mt-0.5 text-[13px] leading-snug text-[#98a8c0]">
-                    Creates or wakes a 2-core workspace with a 15-minute idle
-                    stop.
+                    Creates or wakes a 2-core workspace with a{" "}
+                    {`${DEFAULT_IDLE_TIMEOUT_MINUTES}-minute idle`} stop.
                   </p>
                 </div>
               </li>
