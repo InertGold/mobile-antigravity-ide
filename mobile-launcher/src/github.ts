@@ -144,6 +144,14 @@ const TRANSITION_STATES = new Set([
   "Moving",
   "Updating",
 ]);
+const PRIMARY_CTA_DISABLED_LABELS: Record<string, string> = {
+  ShuttingDown: "Stopping Devbox...",
+  Starting: "Starting Devbox...",
+  Queued: "Creating Devbox...",
+  Provisioning: "Provisioning Devbox...",
+  Rebuilding: "Rebuilding Devbox...",
+  Updating: "Updating Devbox...",
+};
 const CREATING_STATES = new Set(["Queued", "Provisioning", "Rebuilding"]);
 const TERMINAL_ERROR_STATES = new Set(["Failed", "Archived", "Unavailable"]);
 
@@ -953,6 +961,165 @@ export function isCodespaceRunning(state: string): boolean {
 
 export function isCodespaceTransitioning(state: string): boolean {
   return TRANSITION_STATES.has(state);
+}
+
+export function isPrimaryCtaDisabledForState(
+  state: string | null | undefined,
+): boolean {
+  if (!state) return false;
+  return Object.prototype.hasOwnProperty.call(PRIMARY_CTA_DISABLED_LABELS, state);
+}
+
+export function getTransitionalCtaLabel(
+  state: string | null | undefined,
+): string | null {
+  if (!state) return null;
+  return Object.prototype.hasOwnProperty.call(PRIMARY_CTA_DISABLED_LABELS, state)
+    ? PRIMARY_CTA_DISABLED_LABELS[state]
+    : null;
+}
+
+export type ShutdownPollStatus =
+  | "shutdown"
+  | "state_changed"
+  | "not_found"
+  | "timeout";
+
+export interface ShutdownPollResult {
+  status: ShutdownPollStatus;
+  codespace: CodespaceSummary | null;
+}
+
+export interface ShutdownPollTrigger {
+  checkNow: () => void;
+}
+
+export interface WaitForCodespaceShutdownOptions {
+  token: string;
+  codespaceName: string;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  httpClient?: HttpClient;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
+  isPaused?: () => boolean;
+  onUpdate?: (codespace: CodespaceSummary) => void;
+  onReady?: (trigger: ShutdownPollTrigger) => void;
+}
+
+export async function waitForCodespaceShutdown(
+  options: WaitForCodespaceShutdownOptions,
+): Promise<ShutdownPollResult> {
+  const pollIntervalMs = options.pollIntervalMs ?? 3000;
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
+  const deadline = now() + timeoutMs;
+
+  let lastCodespace: CodespaceSummary | null = null;
+  let activeSleepController: AbortController | null = null;
+  let wakeRequested = false;
+
+  const sleepWithWake = async (ms: number): Promise<void> => {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+    const controller = new AbortController();
+    activeSleepController = controller;
+    const onParentAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      await sleep(ms, controller.signal);
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (isAbortError(err) && controller.signal.aborted) {
+        return;
+      }
+      throw err;
+    } finally {
+      options.signal?.removeEventListener("abort", onParentAbort);
+      if (activeSleepController === controller) {
+        activeSleepController = null;
+      }
+    }
+  };
+
+  options.onReady?.({
+    checkNow: () => {
+      if (options.signal?.aborted) return;
+      wakeRequested = true;
+      activeSleepController?.abort();
+    },
+  });
+
+  while (now() < deadline) {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+
+    if (!wakeRequested) {
+      const remainingMs = Math.max(0, deadline - now());
+      if (remainingMs <= 0) break;
+      await sleepWithWake(Math.min(pollIntervalMs, remainingMs));
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+    }
+
+    const wasWakeRequested = wakeRequested;
+    wakeRequested = false;
+
+    if (!wasWakeRequested && now() >= deadline) {
+      break;
+    }
+
+    if (options.isPaused?.()) {
+      continue;
+    }
+
+    let cs: CodespaceSummary;
+    try {
+      cs = await getCodespace(
+        options.token,
+        options.codespaceName,
+        options.httpClient,
+      );
+    } catch (err) {
+      if (options.signal?.aborted || isAbortError(err)) {
+        throw createAbortError();
+      }
+      if (err instanceof GitHubApiError && err.status === 404) {
+        return { status: "not_found", codespace: null };
+      }
+      if (err instanceof GitHubApiError && err.isUnauthorized) {
+        throw err;
+      }
+      if (isTransientNetworkError(err)) {
+        continue;
+      }
+      throw err;
+    }
+
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+
+    lastCodespace = cs;
+    options.onUpdate?.(cs);
+
+    if (cs.state === "Shutdown" || cs.state === "Stopped") {
+      return { status: "shutdown", codespace: cs };
+    }
+
+    if (cs.state !== "ShuttingDown") {
+      return { status: "state_changed", codespace: cs };
+    }
+  }
+
+  return { status: "timeout", codespace: lastCodespace };
 }
 
 export function mapCodespaceProgress(

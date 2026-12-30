@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 import {
   buildCodespaceIdeUrl,
   findTargetCodespace,
+  getTransitionalCtaLabel,
+  GitHubApiError,
   GitHubAuthError,
+  isPrimaryCtaDisabledForState,
   isTransientNetworkError,
   mapCodespaceProgress,
   NETWORK_WAITING_MESSAGE,
@@ -12,11 +15,13 @@ import {
   requestDeviceCode,
   selectLowestCost2CoreMachine,
   waitForCodespaceReady,
+  waitForCodespaceShutdown,
   type CodespaceSummary,
   type DevicePollStatus,
   type DevicePollTrigger,
   type HttpClient,
   type HttpResponse,
+  type ShutdownPollTrigger,
 } from "./github.ts";
 import { parseRepoSlug, resolveLauncherConfig } from "./config.ts";
 
@@ -541,5 +546,200 @@ describe("URL construction, progress states, and repo config", () => {
     assert.equal(cfg.fullName, "InertGold/mobile-antigravity-ide");
     assert.equal(cfg.isCustomClientId, false);
     assert.equal(cfg.isCustomRepo, false);
+  });
+});
+
+describe("ShuttingDown polling and transitional primary CTA helpers", () => {
+  it("disables primary CTA and supplies labels for ShuttingDown and transitional states", () => {
+    const disabledCases: Array<[string, string]> = [
+      ["ShuttingDown", "Stopping Devbox..."],
+      ["Starting", "Starting Devbox..."],
+      ["Queued", "Creating Devbox..."],
+      ["Provisioning", "Provisioning Devbox..."],
+      ["Rebuilding", "Rebuilding Devbox..."],
+      ["Updating", "Updating Devbox..."],
+    ];
+
+    for (const [state, expectedLabel] of disabledCases) {
+      assert.equal(isPrimaryCtaDisabledForState(state), true, `expected ${state} disabled`);
+      assert.equal(getTransitionalCtaLabel(state), expectedLabel);
+    }
+
+    const enabledCases: Array<string | null | undefined> = [
+      null,
+      undefined,
+      "Available",
+      "Shutdown",
+      "Stopped",
+      "Unknown",
+    ];
+    for (const state of enabledCases) {
+      assert.equal(
+        isPrimaryCtaDisabledForState(state),
+        false,
+        `expected ${String(state)} enabled`,
+      );
+      assert.equal(getTransitionalCtaLabel(state), null);
+    }
+  });
+
+  it("polls GET /user/codespaces/{name} every 3s until ShuttingDown flips to Shutdown", async () => {
+    const queue = ["ShuttingDown", "ShuttingDown", "Shutdown"];
+    const sleepCalls: number[] = [];
+    const requestedUrls: string[] = [];
+    const observedStates: string[] = [];
+    let fakeNow = 10_000;
+
+    const result = await waitForCodespaceShutdown({
+      token: "gho_test",
+      codespaceName: "zero-gravity-box",
+      pollIntervalMs: 3000,
+      timeoutMs: 90_000,
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        fakeNow += ms;
+      },
+      httpClient: async (req) => {
+        requestedUrls.push(req.url);
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: queue.shift() ?? "Shutdown" },
+        };
+      },
+      onUpdate: (cs) => observedStates.push(cs.state),
+    });
+
+    assert.equal(result.status, "shutdown");
+    assert.equal(result.codespace?.state, "Shutdown");
+    assert.deepEqual(sleepCalls, [3000, 3000, 3000]);
+    assert.deepEqual(observedStates, ["ShuttingDown", "ShuttingDown", "Shutdown"]);
+    assert.ok(
+      requestedUrls.every(
+        (url) => url === "https://api.github.com/user/codespaces/zero-gravity-box",
+      ),
+    );
+  });
+
+  it("stops cleanly with timeout after 90s when remaining ShuttingDown", async () => {
+    let fakeNow = 0;
+    let calls = 0;
+
+    const result = await waitForCodespaceShutdown({
+      token: "gho_test",
+      codespaceName: "zero-gravity-box",
+      pollIntervalMs: 3000,
+      timeoutMs: 90_000,
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms;
+      },
+      httpClient: async () => {
+        calls += 1;
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "ShuttingDown" },
+        };
+      },
+    });
+
+    assert.equal(result.status, "timeout");
+    assert.equal(result.codespace?.state, "ShuttingDown");
+    assert.equal(calls, 29);
+  });
+
+  it("pauses shutdown polling while backgrounded, resumes on checkNow, and handles transient errors", async () => {
+    let paused = true;
+    let pollCalls = 0;
+    let trigger: ShutdownPollTrigger | undefined;
+    let releaseSleep: (() => void) | null = null;
+
+    const promise = waitForCodespaceShutdown({
+      token: "gho_test",
+      codespaceName: "zero-gravity-box",
+      pollIntervalMs: 3000,
+      timeoutMs: 90_000,
+      isPaused: () => paused,
+      onReady: (t) => {
+        trigger = t;
+      },
+      sleep: (_ms, signal) =>
+        new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            const err = new Error("wake");
+            err.name = "AbortError";
+            reject(err);
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          releaseSleep = () => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          };
+        }),
+      httpClient: async () => {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        return {
+          status: 200,
+          data: { name: "zero-gravity-box", state: "Shutdown" },
+        };
+      },
+    });
+
+    // Interval fires while backgrounded -> no network request.
+    releaseSleep!();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pollCalls, 0);
+
+    // Return to foreground -> immediate poll hits transient error and stays alive.
+    paused = false;
+    trigger!.checkNow();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pollCalls, 1);
+
+    // Next interval completes Shutdown.
+    releaseSleep!();
+    const result = await promise;
+    assert.equal(result.status, "shutdown");
+    assert.equal(result.codespace?.state, "Shutdown");
+    assert.equal(pollCalls, 2);
+  });
+
+  it("propagates 401 unauthorized and handles 404 or AbortSignal cleanly", async () => {
+    await assert.rejects(
+      () =>
+        waitForCodespaceShutdown({
+          token: "gho_expired",
+          codespaceName: "zero-gravity-box",
+          sleep: async () => {},
+          httpClient: async () => ({ status: 401, data: { message: "Bad credentials" } }),
+        }),
+      (err: unknown) => err instanceof GitHubApiError && err.isUnauthorized,
+    );
+
+    const missing = await waitForCodespaceShutdown({
+      token: "gho_test",
+      codespaceName: "zero-gravity-box",
+      sleep: async () => {},
+      httpClient: async () => ({ status: 404, data: { message: "Not Found" } }),
+    });
+    assert.deepEqual(missing, { status: "not_found", codespace: null });
+
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      () =>
+        waitForCodespaceShutdown({
+          token: "gho_test",
+          codespaceName: "zero-gravity-box",
+          signal: controller.signal,
+          httpClient: async () => {
+            throw new Error("should not run when aborted");
+          },
+        }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
   });
 });

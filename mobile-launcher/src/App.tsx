@@ -39,20 +39,24 @@ import {
   createCodespace,
   fetchGitHubUser,
   findTargetCodespace,
+  getTransitionalCtaLabel,
   isCodespaceRunning,
   isCodespaceTransitioning,
+  isPrimaryCtaDisabledForState,
   listCodespaces,
   pollForAccessToken,
   requestDeviceCode,
   startCodespace,
   stopCodespace,
   waitForCodespaceReady,
+  waitForCodespaceShutdown,
   type CodespaceSummary,
   type DeviceCodeResponse,
   type DevicePollStatus,
   type DevicePollTrigger,
   type DevboxProgressLabel,
   type GitHubUser,
+  type ShutdownPollTrigger,
 } from "./github.ts";
 import {
   copyText,
@@ -185,11 +189,14 @@ export function App() {
 
   const [error, setError] = useState<string | null>(null);
   const [infoNote, setInfoNote] = useState<string | null>(null);
+  const [shutdownPollNonce, setShutdownPollNonce] = useState(0);
 
   const authAbortRef = useRef<AbortController | null>(null);
   const pollTriggerRef = useRef<DevicePollTrigger | null>(null);
   const isAppForegroundRef = useRef<boolean>(!isDocumentHidden());
   const wakeAbortRef = useRef<AbortController | null>(null);
+  const shutdownAbortRef = useRef<AbortController | null>(null);
+  const shutdownPollTriggerRef = useRef<ShutdownPollTrigger | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeConfig = useMemo(
@@ -207,6 +214,9 @@ export function App() {
     authAbortRef.current = null;
     wakeAbortRef.current?.abort();
     wakeAbortRef.current = null;
+    shutdownPollTriggerRef.current = null;
+    shutdownAbortRef.current?.abort();
+    shutdownAbortRef.current = null;
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -224,6 +234,7 @@ export function App() {
       onForeground: () => {
         isAppForegroundRef.current = true;
         pollTriggerRef.current?.checkNow({ graceDelayMs: 300 });
+        shutdownPollTriggerRef.current?.checkNow();
       },
     });
   }, []);
@@ -261,6 +272,10 @@ export function App() {
         setAvatarFailed(false);
         const match = findTargetCodespace(allSpaces, targetRepoFullName);
         setCodespace(match);
+        if (match?.state === "ShuttingDown") {
+          setInfoNote("Workspace stopping to save your free monthly core-hours.");
+          setShutdownPollNonce((prev) => prev + 1);
+        }
         setError(null);
         return match;
       } catch (err) {
@@ -432,8 +447,93 @@ export function App() {
     await openExternalBrowser(ideUrl, { fullscreen: true });
   }, []);
 
+  useEffect(() => {
+    if (
+      screen !== "dashboard" ||
+      !token ||
+      !codespace?.name ||
+      codespace.state !== "ShuttingDown"
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    shutdownAbortRef.current?.abort();
+    shutdownAbortRef.current = controller;
+
+    void waitForCodespaceShutdown({
+      token,
+      codespaceName: codespace.name,
+      pollIntervalMs: 3000,
+      timeoutMs: 90_000,
+      signal: controller.signal,
+      isPaused: () => !isAppForegroundRef.current,
+      onReady: (trigger) => {
+        if (shutdownAbortRef.current === controller) {
+          shutdownPollTriggerRef.current = trigger;
+        }
+      },
+      onUpdate: (latest) => {
+        if (!controller.signal.aborted) {
+          setCodespace(latest);
+        }
+      },
+    })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.status === "shutdown") {
+          setInfoNote("Workspace stopped. Free monthly core-hours paused.");
+        } else if (result.status === "not_found") {
+          setCodespace(null);
+          setInfoNote(null);
+        } else if (result.status === "state_changed") {
+          setInfoNote(null);
+        } else if (result.status === "timeout") {
+          setInfoNote(
+            "Still shutting down on GitHub. Tap refresh in a moment.",
+          );
+        }
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        if (err instanceof GitHubApiError && err.isUnauthorized) {
+          void handleSignOut("Your GitHub session expired. Sign in again.");
+          return;
+        }
+        setError(formatErrorMessage(err));
+      })
+      .finally(() => {
+        if (shutdownAbortRef.current === controller) {
+          shutdownPollTriggerRef.current = null;
+          shutdownAbortRef.current = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (shutdownAbortRef.current === controller) {
+        shutdownPollTriggerRef.current = null;
+        shutdownAbortRef.current = null;
+      }
+    };
+  }, [
+    codespace?.name,
+    codespace?.state,
+    handleSignOut,
+    screen,
+    shutdownPollNonce,
+    token,
+  ]);
+
   const handleLaunchOrOpen = useCallback(async () => {
-    if (!token || isWorking) return;
+    if (
+      !token ||
+      isWorking ||
+      isStopping ||
+      isPrimaryCtaDisabledForState(codespace?.state)
+    ) {
+      return;
+    }
     setError(null);
     setInfoNote(null);
 
@@ -524,7 +624,14 @@ export function App() {
   }, []);
 
   const handleStopWorkspace = useCallback(async () => {
-    if (!token || !codespace || isStopping) return;
+    if (
+      !token ||
+      !codespace ||
+      isStopping ||
+      codespace.state === "ShuttingDown"
+    ) {
+      return;
+    }
     setError(null);
     setInfoNote(null);
     wakeAbortRef.current?.abort();
@@ -536,14 +643,11 @@ export function App() {
     try {
       const updated = await stopCodespace(token, codespace.name);
       setCodespace(updated);
-      setInfoNote("Workspace stopping to save your free monthly core-hours.");
-
-      const refreshedSpaces = await listCodespaces(token);
-      const match = findTargetCodespace(refreshedSpaces, activeConfig.fullName);
-      if (match) {
-        setCodespace(match);
+      if (updated.state === "Shutdown" || updated.state === "Stopped") {
+        setInfoNote("Workspace stopped. Free monthly core-hours paused.");
       } else {
-        setCodespace({ ...updated, state: "Shutdown" });
+        setInfoNote("Workspace stopping to save your free monthly core-hours.");
+        setShutdownPollNonce((prev) => prev + 1);
       }
     } catch (err) {
       if (err instanceof GitHubApiError && err.isUnauthorized) {
@@ -554,7 +658,7 @@ export function App() {
     } finally {
       setIsStopping(false);
     }
-  }, [activeConfig.fullName, codespace, handleSignOut, isStopping, token]);
+  }, [codespace, handleSignOut, isStopping, token]);
 
   const handleSaveAdvanced = useCallback(
     async (event: FormEvent) => {
@@ -623,12 +727,27 @@ export function App() {
     }
   }, [refreshDashboard, token]);
 
+  const transitionalLabel = useMemo(
+    () => getTransitionalCtaLabel(codespace?.state),
+    [codespace?.state],
+  );
+
+  const isPrimaryCtaBusy =
+    isWorking ||
+    isStopping ||
+    isPrimaryCtaDisabledForState(codespace?.state);
+
+  const showPrimarySpinner =
+    isWorking || isStopping || Boolean(transitionalLabel);
+
   const primaryCtaLabel = useMemo(() => {
+    if (isStopping) return "Stopping Devbox...";
     if (isWorking && progressLabel) return progressLabel;
+    if (transitionalLabel) return transitionalLabel;
     if (!codespace) return "Create & Launch IDE";
     if (isCodespaceRunning(codespace.state)) return "Open IDE";
     return "Wake & Open IDE";
-  }, [codespace, isWorking, progressLabel]);
+  }, [codespace, isStopping, isWorking, progressLabel, transitionalLabel]);
 
   const showStopButton =
     Boolean(codespace) &&
@@ -958,11 +1077,11 @@ export function App() {
             <div className="mt-5 flex flex-col gap-2.5">
               <button
                 type="button"
-                disabled={isWorking || isStopping}
+                disabled={isPrimaryCtaBusy}
                 onClick={() => void handleLaunchOrOpen()}
                 className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#5b9dff] px-4 py-3 text-[15px] font-semibold text-[#07111f] transition-colors hover:bg-[#78b0ff] disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
               >
-                {isWorking ? (
+                {showPrimarySpinner ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : !codespace ? (
                   <Plus className="h-4 w-4" />
