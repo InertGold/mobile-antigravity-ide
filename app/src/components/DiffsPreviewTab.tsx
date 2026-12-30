@@ -25,6 +25,7 @@ import {
   fetchFile,
   fetchGitDiff,
   fetchPreviewErrors,
+  fetchPreviewPorts,
   saveFile,
 } from "../lib/api.ts";
 import {
@@ -43,24 +44,51 @@ interface UnifiedDiffEntry extends FileDiffItem {
   relPath: string;
 }
 
-function isCodespacesHost(hostname: string): boolean {
-  return /^.+-\d+\.app\.github\.dev$/.test(hostname);
-}
-
-function isLocalHost(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1";
-}
-
 function buildPreviewUrlForPort(port: string): string {
-  const { hostname } = window.location;
-  if (isCodespacesHost(hostname)) {
-    const replaced = hostname.replace(/-\d+\.app\.github\.dev$/, `-${port}.app.github.dev`);
-    return `https://${replaced}`;
+  const cleaned = port.trim().replace(/^:/, "");
+  return `/preview/${cleaned}/`;
+}
+
+const LOCAL_PREVIEW_INPUT_RE =
+  /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(\/.*)?$/i;
+
+const PREVIEW_ROUTE_RE = /^\/preview\/(\d{2,5})(?:\/|$)/;
+
+function resolvePreviewInput(
+  rawInput: string
+): { targetUrl: string; port: string | null } | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  if (/^:?\d{2,5}$/.test(trimmed)) {
+    const port = trimmed.replace(/^:/, "");
+    return { targetUrl: buildPreviewUrlForPort(port), port };
   }
-  if (isLocalHost(hostname)) {
-    return `http://localhost:${port}`;
+
+  const localMatch = LOCAL_PREVIEW_INPUT_RE.exec(trimmed);
+  if (localMatch?.[1]) {
+    const port = localMatch[1];
+    const subpath = localMatch[2] || "/";
+    return { targetUrl: `/preview/${port}${subpath}`, port };
   }
-  return `http://${hostname}:${port}`;
+
+  if (trimmed.startsWith("/preview/")) {
+    const routeMatch = PREVIEW_ROUTE_RE.exec(trimmed);
+    return {
+      targetUrl: trimmed,
+      port: routeMatch?.[1] ?? null,
+    };
+  }
+
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return { targetUrl: trimmed, port: null };
+  }
+
+  if (trimmed.startsWith("/")) {
+    return { targetUrl: trimmed, port: null };
+  }
+
+  return { targetUrl: `https://${trimmed}`, port: null };
 }
 
 async function copyTextSafe(text: string): Promise<boolean> {
@@ -543,11 +571,31 @@ function PreviewPane() {
   const [urlInput, setUrlInput] = useState<string>("");
   const [activeUrl, setActiveUrl] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [probedPorts, setProbedPorts] = useState<number[]>([]);
 
   // Runtime browser error capture state
   const [browserErrors, setBrowserErrors] = useState<PreviewErrorRecord[]>([]);
   const [errorsExpanded, setErrorsExpanded] = useState<boolean>(false);
   const [userCollapsedErrors, setUserCollapsedErrors] = useState<boolean>(false);
+
+  const loadProbedPorts = useCallback(async () => {
+    try {
+      const ports = await fetchPreviewPorts();
+      setProbedPorts(ports);
+    } catch {
+      // Ignore transient polling failures
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProbedPorts();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadProbedPorts();
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadProbedPorts]);
 
   const loadBrowserErrors = useCallback(async () => {
     if (!activeProject) {
@@ -624,7 +672,7 @@ function PreviewPane() {
   };
 
   const runningDetectedPorts = useMemo(() => {
-    const portMap = new Map<number, { port: number; processId: string; label: string; isActiveProject: boolean }>();
+    const portMap = new Map<number, { port: number; processId: string | null; label: string; isActiveProject: boolean }>();
     for (const proc of processes) {
       if (proc.status !== "running") continue;
       for (const port of proc.detectedPorts) {
@@ -639,19 +687,26 @@ function PreviewPane() {
         }
       }
     }
+    for (const port of probedPorts) {
+      if (!portMap.has(port)) {
+        portMap.set(port, {
+          port,
+          processId: null,
+          label: `Live local server :${port}`,
+          isActiveProject: false,
+        });
+      }
+    }
     return Array.from(portMap.values()).sort((a, b) => {
       if (a.isActiveProject !== b.isActiveProject) return a.isActiveProject ? -1 : 1;
       return a.port - b.port;
     });
-  }, [processes, activeProject]);
+  }, [processes, activeProject, probedPorts]);
 
   const activePortsSet = useMemo(
     () => new Set(runningDetectedPorts.map((d) => String(d.port))),
     [runningDetectedPorts]
   );
-
-  const isLocal = isLocalHost(window.location.hostname);
-  const isCodespaces = isCodespacesHost(window.location.hostname);
 
   const loadPort = (port: string) => {
     const cleaned = port.trim().replace(/^:/, "");
@@ -673,27 +728,18 @@ function PreviewPane() {
   }, [previewPort]);
 
   const applyUrl = () => {
-    const trimmed = urlInput.trim();
-    if (!trimmed) return;
-    if (/^:?\d{2,5}$/.test(trimmed)) {
-      loadPort(trimmed);
-      return;
-    }
-    const normalized =
-      trimmed.startsWith("http://") ||
-      trimmed.startsWith("https://") ||
-      trimmed.startsWith("/")
-        ? trimmed
-        : `http://${trimmed}`;
-    setUrlInput(normalized);
-    setActiveUrl(normalized);
+    const resolved = resolvePreviewInput(urlInput);
+    if (!resolved) return;
+    setPreviewPort(resolved.port);
+    setUrlInput(resolved.targetUrl);
+    setActiveUrl(resolved.targetUrl);
     setReloadNonce((n) => n + 1);
   };
 
   const openLogsForCurrent = () => {
     const match = runningDetectedPorts.find(
       (d) => previewPort && String(d.port) === previewPort
-    ) ?? runningDetectedPorts[0];
+    ) ?? runningDetectedPorts.find((d) => d.processId !== null);
     setProcessSheetOpen(true, match?.processId ?? null);
   };
 
@@ -714,7 +760,7 @@ function PreviewPane() {
             autoCapitalize="off"
             spellCheck={false}
             data-testid="preview-url-input"
-            placeholder={isCodespaces ? "Port (e.g. 5173) or URL" : "Port (e.g. 5173) or http://localhost:5173"}
+            placeholder="Port (e.g. 5173), localhost URL, or https://..."
             className="flex-1 h-8 px-2.5 rounded-lg bg-canvas border border-line focus:border-accent focus:outline-none text-[12px] font-mono text-ink placeholder:text-ink-dim"
           />
           <button
@@ -728,7 +774,10 @@ function PreviewPane() {
           <button
             type="button"
             disabled={!activeUrl}
-            onClick={() => setReloadNonce((n) => n + 1)}
+            onClick={() => {
+              void loadProbedPorts();
+              setReloadNonce((n) => n + 1);
+            }}
             className="h-8 w-8 rounded-lg bg-elevated border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0 disabled:opacity-40"
             aria-label="Reload preview"
           >
@@ -742,7 +791,7 @@ function PreviewPane() {
             const selected = previewPort === String(item.port);
             return (
               <button
-                key={`${item.processId}:${item.port}`}
+                key={`${item.processId ?? "probed"}:${item.port}`}
                 type="button"
                 data-testid={`preview-detected-port-${item.port}`}
                 onClick={() => loadPort(String(item.port))}
@@ -795,7 +844,7 @@ function PreviewPane() {
             </a>
           ) : (
             <span className="text-[10.5px] text-ink-dim truncate">
-              {isCodespaces ? "Codespaces subdomain auto-mapping" : "Localhost preview mapping"}
+              Same-origin preview proxy via :8787
             </span>
           )}
         </div>
@@ -913,12 +962,11 @@ function PreviewPane() {
           </div>
         )}
 
-        {isLocal && activeUrl && (
+        {!activeUrl && runningDetectedPorts.length === 0 && (
           <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated/70 border border-line text-[10.5px] text-ink-muted leading-snug">
             <Info className="w-3.5 h-3.5 text-accent shrink-0 mt-0.5" />
             <span>
-              If this container port isn&apos;t published on localhost yet, forward it or use{" "}
-              <strong className="text-ink">Logs / Send Errors</strong> to inspect output.
+              Dev servers on local ports auto-proxy through <strong className="text-ink">/preview/&lt;port&gt;/</strong>. No extra port forwarding needed.
             </span>
           </div>
         )}

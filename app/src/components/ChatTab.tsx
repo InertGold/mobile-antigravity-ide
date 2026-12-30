@@ -70,6 +70,7 @@ export function ChatTab() {
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
   const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
   const openFile = useIdeStore((s) => s.openFile);
+  const openPreviewForPort = useIdeStore((s) => s.openPreviewForPort);
   const rewindSession = useIdeStore((s) => s.rewindSession);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
@@ -215,6 +216,7 @@ export function ChatTab() {
                       projectName={activeProject?.name ?? null}
                       projectPath={activeProject?.path ?? null}
                       onOpenFile={(relPath) => void openFile(relPath, true)}
+                      onPreviewPort={openPreviewForPort}
                     />
                   </div>
                 );

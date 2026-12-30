@@ -60,3 +60,17 @@ export function redactSensitive(input: string): string {
     .replace(EMAIL_RE, "[redacted-email]")
     .replace(BEARER_RE, "Bearer [redacted-token]");
 }
+
+/**
+ * Returns a copy of process.env with PORT removed so spawned `agy` and
+ * project dev servers never collide with the bridge's listening port (8787).
+ */
+export function childEnvWithoutPort(
+  extra?: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, ...extra };
+  if (!extra || !Object.prototype.hasOwnProperty.call(extra, "PORT")) {
+    delete env.PORT;
+  }
+  return env;
+}

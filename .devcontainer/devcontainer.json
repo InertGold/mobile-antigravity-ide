@@ -11,10 +11,25 @@
     "HOST": "0.0.0.0",
     "PORT": "8787"
   },
-  "forwardPorts": [8787],
+  "forwardPorts": [8787, 3000, 5173, 8000],
   "portsAttributes": {
     "8787": {
       "label": "Antigravity Mobile IDE",
+      "visibility": "private",
+      "onAutoForward": "silent"
+    },
+    "3000": {
+      "label": "Dev Server (:3000)",
+      "visibility": "private",
+      "onAutoForward": "silent"
+    },
+    "5173": {
+      "label": "Vite Dev Server (:5173)",
+      "visibility": "private",
+      "onAutoForward": "silent"
+    },
+    "8000": {
+      "label": "Dev Server (:8000)",
       "visibility": "private",
       "onAutoForward": "silent"
     }

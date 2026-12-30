@@ -9,6 +9,10 @@ import { EventStore } from "./db/store.ts";
 import { ShadowCheckpointManager } from "./git/checkpoints.ts";
 import { JailedGitService } from "./git/service.ts";
 import { PreviewErrorBuffer } from "./runtime/preview-errors.ts";
+import {
+  createBridgeFetchHandler,
+  createPreviewWsHandlers,
+} from "./runtime/preview-proxy.ts";
 import { ProcessManager } from "./runtime/process-manager.ts";
 import { createBridgeApp } from "./server.ts";
 import { WsHub } from "./ws/hub.ts";
@@ -35,6 +39,8 @@ const previewErrors = new PreviewErrorBuffer();
 const configManager = new ConfigManager(config.projectsRoot, config.mcpConfigPath);
 const sessions = new AcpSessionManager(config, store, hub, checkpoints);
 
+let listeningPort = config.port;
+
 const app = createBridgeApp({
   config,
   store,
@@ -47,14 +53,20 @@ const app = createBridgeApp({
   processes,
   configManager,
   previewErrors,
+  getBridgePort: () => listeningPort,
 });
 
 const server = Bun.serve({
   hostname: config.host,
   port: config.port,
-  fetch: app.fetch,
-  websocket,
+  fetch: createBridgeFetchHandler({
+    appFetch: app.fetch,
+    getBridgePort: () => listeningPort,
+    appDistDir: config.appDistDir,
+  }),
+  websocket: createPreviewWsHandlers(websocket),
 });
+listeningPort = server.port ?? config.port;
 
 console.log(
   JSON.stringify({

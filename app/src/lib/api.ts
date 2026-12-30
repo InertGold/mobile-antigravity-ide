@@ -459,6 +459,11 @@ export async function clearPreviewErrors(
   return requestJson(`/api/preview/errors?${params}`, { method: "DELETE" });
 }
 
+export async function fetchPreviewPorts(): Promise<number[]> {
+  const res = await requestJson<{ ports: number[] }>("/api/preview/ports");
+  return Array.isArray(res.ports) ? res.ports : [];
+}
+
 export async function fetchSessions(projectId?: string): Promise<SessionRecord[]> {
   const url = projectId
     ? `/api/sessions?${new URLSearchParams({ projectId })}`

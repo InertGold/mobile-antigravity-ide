@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
-import { redactSensitive } from "../config.ts";
+import { childEnvWithoutPort, redactSensitive } from "../config.ts";
 import type {
   AuthFlowState,
   AuthPendingLoginInfo,
@@ -360,7 +360,7 @@ export class AgyAuthFlowManager {
         stdout: "pipe",
         stderr: "pipe",
         detached: true,
-        env: this.env ? { ...process.env, ...this.env } : process.env,
+        env: childEnvWithoutPort(this.env),
       });
 
       const nowMs = Date.now();

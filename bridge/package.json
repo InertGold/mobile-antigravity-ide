@@ -14,7 +14,8 @@
     "test:phase1b": "bun run scripts/test-phase1b.ts",
     "test:phase1c": "bun run scripts/test-phase1c.ts",
     "test:v1-1": "bun run scripts/test-v1-1.ts",
-    "test:all": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c && bun run test:v1-1",
+    "test:preview-proxy": "bun test src/runtime/preview-proxy.test.ts",
+    "test:all": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c && bun run test:v1-1 && bun run test:preview-proxy",
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {

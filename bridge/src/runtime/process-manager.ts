@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { childEnvWithoutPort } from "../config.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
 import type {
   ManagedProcessInfo,
@@ -530,11 +531,10 @@ export class ProcessManager {
       stdout: "pipe",
       stderr: "pipe",
       detached: true,
-      env: {
-        ...process.env,
+      env: childEnvWithoutPort({
         FORCE_COLOR: "0",
         NO_COLOR: "1",
-      },
+      }),
     });
 
     let resolveExit!: () => void;

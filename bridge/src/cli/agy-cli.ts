@@ -1,4 +1,4 @@
-import { redactSensitive } from "../config.ts";
+import { childEnvWithoutPort, redactSensitive } from "../config.ts";
 import type { UsageResponse } from "../types.ts";
 
 export interface AgyCliServiceOptions {
@@ -23,6 +23,7 @@ async function runCommandWithTimeout(
   timeoutMs: number
 ): Promise<{ exitCode: number; stdout: string }> {
   const proc = Bun.spawn(cmd, {
+    env: childEnvWithoutPort(),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",

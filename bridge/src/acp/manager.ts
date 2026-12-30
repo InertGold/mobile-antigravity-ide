@@ -1,6 +1,6 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { readFileSync } from "node:fs";
-import { redactSensitive, type BridgeConfig } from "../config.ts";
+import { childEnvWithoutPort, redactSensitive, type BridgeConfig } from "../config.ts";
 import type { EventStore } from "../db/store.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
 import type { ShadowCheckpointManager } from "../git/checkpoints.ts";
@@ -93,6 +93,7 @@ function normalizeAcpRequestId(id: acp.JsonRpcId | undefined): string | number |
 function spawnAgyAcp(agyBin: string, cwd: string): SpawnedStream {
   const proc = Bun.spawn([agyBin, "acp", "--stdio"], {
     cwd,
+    env: childEnvWithoutPort(),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",

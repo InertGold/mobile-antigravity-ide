@@ -19,6 +19,14 @@ import {
 import { CheckpointNotFoundError, ShadowCheckpointManager } from "./git/checkpoints.ts";
 import { GitServiceError, JailedGitService } from "./git/service.ts";
 import { PreviewErrorBuffer, renderPreviewCaptureScript } from "./runtime/preview-errors.ts";
+import {
+  detectListeningDevPorts,
+  extractPreviewPortFromReferer,
+  isIdeOwnedPath,
+  matchPreviewPath,
+  parsePreviewPort,
+  proxyHttpToPort,
+} from "./runtime/preview-proxy.ts";
 import { ProcessManager, ProcessManagerError } from "./runtime/process-manager.ts";
 import {
   AuthLoginCancelRequestSchema,
@@ -72,6 +80,7 @@ export interface BridgeAppDeps {
   processes: ProcessManager;
   configManager: ConfigManager;
   previewErrors?: PreviewErrorBuffer;
+  getBridgePort?: () => number;
 }
 
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number | null {
@@ -272,6 +281,7 @@ function setPreviewCorsHeaders(headerFn: (name: string, value: string) => void):
 export function createBridgeApp(deps: BridgeAppDeps): Hono {
   const { config, store, hub, sessions, cli, authFlow, checkpoints, git, processes, configManager } = deps;
   const previewErrors = deps.previewErrors ?? new PreviewErrorBuffer();
+  const getBridgePort = deps.getBridgePort ?? (() => config.port);
   const app = new Hono();
 
   app.onError((err, c) => {
@@ -397,11 +407,14 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     return { name: parsed.data, realProjectsRoot, realDir };
   }
 
-  // Security headers for same-origin serving
+  // Security headers for same-origin serving (preview proxy uses same-origin Referrer-Policy
+  // so root-relative sub-requests carry Referer for dev-server asset/HMR routing).
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "no-referrer");
+    if (!c.res.headers.has("Referrer-Policy") && !c.req.path.startsWith("/preview")) {
+      c.header("Referrer-Policy", "no-referrer");
+    }
   });
 
   // ---------- REST API ----------
@@ -1567,6 +1580,19 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     return c.json({ ok: true, project: parsedProject.data, cleared });
   });
 
+  app.get("/api/preview/ports", async (c) => {
+    const runningList = await processes.list();
+    const trackedPorts: number[] = [];
+    for (const proc of runningList) {
+      if (proc.status !== "running") continue;
+      for (const port of proc.detectedPorts) {
+        trackedPorts.push(port);
+      }
+    }
+    const ports = await detectListeningDevPorts(trackedPorts, getBridgePort());
+    return c.json({ ports });
+  });
+
   // Never let unknown /api/* requests fall through to HTML placeholder or static files
   app.all("/api/*", (c) => c.json({ error: "API route not found." }, 404));
 
@@ -1682,6 +1708,46 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
         hub.unsubscribe(sessionId, ws);
       },
     });
+  });
+
+  // ---------- Same-Origin Dev Server Preview Proxy (/preview/:port/*) ----------
+
+  app.all("/*", async (c, next) => {
+    const url = new URL(c.req.url);
+    const bridgePort = getBridgePort();
+
+    const previewMatch = matchPreviewPath(url.pathname);
+    if (previewMatch) {
+      const parsedPort = parsePreviewPort(previewMatch.portRaw, bridgePort);
+      if (!parsedPort.ok) {
+        return c.json({ error: parsedPort.error }, parsedPort.status);
+      }
+      if (!previewMatch.hasTrailingSlash) {
+        return c.redirect(`/preview/${parsedPort.port}/${url.search}`, 307);
+      }
+      return proxyHttpToPort(
+        c.req.raw,
+        parsedPort.port,
+        previewMatch.restPath || "/",
+        url.search
+      );
+    }
+
+    if (url.pathname === "/preview") {
+      return c.json({ error: "Specify a dev server port: /preview/<port>/" }, 400);
+    }
+
+    if (!isIdeOwnedPath(url.pathname, config.appDistDir)) {
+      const refererPort = extractPreviewPortFromReferer(
+        c.req.header("referer") ?? null,
+        bridgePort
+      );
+      if (refererPort !== null) {
+        return proxyHttpToPort(c.req.raw, refererPort, url.pathname, url.search);
+      }
+    }
+
+    return next();
   });
 
   // ---------- Static Assets / Placeholder Fallback ----------
