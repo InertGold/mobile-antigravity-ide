@@ -125,8 +125,10 @@ interface IdeState {
   resolvedDiffKeys: Record<string, true>;
   markDiffResolved: (key: string) => void;
   previewPort: string | null;
-  setPreviewPort: (port: string | null) => void;
-  openPreviewForPort: (port: number) => void;
+  previewPath: string;
+  previewNavNonce: number;
+  setPreviewPort: (port: string | null, path?: string) => void;
+  openPreviewForPort: (port: number, path?: string) => void;
 
   // Sessions & Events & WebSocket
   sessions: SessionRecord[];
@@ -660,14 +662,19 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       resolvedDiffKeys: { ...s.resolvedDiffKeys, [key]: true },
     })),
   previewPort: null,
-  setPreviewPort: (previewPort) => set({ previewPort }),
-  openPreviewForPort: (port) =>
-    set({
+  previewPath: "/",
+  previewNavNonce: 0,
+  setPreviewPort: (previewPort, path = "/") =>
+    set({ previewPort, previewPath: path.startsWith("/") ? path : `/${path}` }),
+  openPreviewForPort: (port, path = "/") =>
+    set((s) => ({
       previewPort: String(port),
+      previewPath: path && path.trim() ? (path.trim().startsWith("/") ? path.trim() : `/${path.trim()}`) : "/",
+      previewNavNonce: s.previewNavNonce + 1,
       processSheetOpen: false,
       activeTab: "diffs",
       diffSubTab: "preview",
-    }),
+    })),
 
   sessions: [],
   activeSessionId: null,

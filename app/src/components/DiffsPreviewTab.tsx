@@ -46,9 +46,10 @@ interface UnifiedDiffEntry extends FileDiffItem {
   relPath: string;
 }
 
-function buildPreviewUrlForPort(port: string): string {
+function buildPreviewUrlForPort(port: string, path = "/"): string {
   const cleaned = port.trim().replace(/^:/, "");
-  return `/preview/${cleaned}/`;
+  const normalizedPath = path && path.trim() ? (path.trim().startsWith("/") ? path.trim() : `/${path.trim()}`) : "/";
+  return `/preview/${cleaned}${normalizedPath}`;
 }
 
 const LOCAL_PREVIEW_INPUT_RE =
@@ -674,6 +675,8 @@ function PreviewPane() {
   const projects = useIdeStore((s) => s.projects);
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
   const previewPort = useIdeStore((s) => s.previewPort);
+  const previewPath = useIdeStore((s) => s.previewPath);
+  const previewNavNonce = useIdeStore((s) => s.previewNavNonce);
   const setPreviewPort = useIdeStore((s) => s.setPreviewPort);
   const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
   const attachContextAndOpenChat = useIdeStore((s) => s.attachContextAndOpenChat);
@@ -859,9 +862,9 @@ function PreviewPane() {
   const loadPort = (port: string) => {
     const cleaned = port.trim().replace(/^:/, "");
     if (!/^\d{2,5}$/.test(cleaned)) return;
-    const target = buildPreviewUrlForPort(cleaned);
+    const target = buildPreviewUrlForPort(cleaned, "/");
     setInceptionDetected(false);
-    setPreviewPort(cleaned);
+    setPreviewPort(cleaned, "/");
     setUrlInput(target);
     setActiveUrl(target);
     setReloadNonce((n) => n + 1);
@@ -869,19 +872,22 @@ function PreviewPane() {
 
   useEffect(() => {
     if (previewPort && /^\d{2,5}$/.test(previewPort)) {
-      const target = buildPreviewUrlForPort(previewPort);
+      const target = buildPreviewUrlForPort(previewPort, previewPath);
       setInceptionDetected(false);
       setUrlInput(target);
       setActiveUrl(target);
       setReloadNonce((n) => n + 1);
     }
-  }, [previewPort]);
+  }, [previewPort, previewPath, previewNavNonce]);
 
   const applyUrl = () => {
     const resolved = resolvePreviewInput(urlInput);
     if (!resolved) return;
     setInceptionDetected(false);
-    setPreviewPort(resolved.port);
+    const subpathMatch = resolved.port
+      ? new RegExp(`^/preview/${resolved.port}(/.*)?$`).exec(resolved.targetUrl)
+      : null;
+    setPreviewPort(resolved.port, subpathMatch?.[1] || "/");
     setUrlInput(resolved.targetUrl);
     setActiveUrl(resolved.targetUrl);
     setReloadNonce((n) => n + 1);

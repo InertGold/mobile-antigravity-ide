@@ -6,13 +6,13 @@ interface SimpleMarkdownProps {
   projectName?: string | null;
   projectPath?: string | null;
   onOpenFile?: (relPath: string) => void;
-  onPreviewPort?: (port: number) => void;
+  onPreviewPort?: (port: number, path?: string) => void;
 }
 
 const LOCAL_PREVIEW_URL_RE =
-  /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})(?:\/[^\s)\]]*)?$/i;
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})(\/[^\s)\]]*)?$/i;
 
-function extractPreviewPort(rawHref: string): number | null {
+export function extractPreviewTarget(rawHref: string): { port: number; path: string } | null {
   const trimmed = rawHref.trim();
   const match = LOCAL_PREVIEW_URL_RE.exec(trimmed);
   if (!match?.[1]) return null;
@@ -20,7 +20,104 @@ function extractPreviewPort(rawHref: string): number | null {
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 8787) {
     return null;
   }
-  return port;
+  const rawPath = match[2] || "/";
+  return {
+    port,
+    path: rawPath.startsWith("/") ? rawPath : `/${rawPath}`,
+  };
+}
+
+const TABLE_SEP_CELL_RE = /^:?-{2,}:?$/;
+
+type TableAlign = "left" | "center" | "right";
+
+function splitMarkdownTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignments(sepLine: string): TableAlign[] | null {
+  if (!sepLine.includes("|")) return null;
+  const cells = splitMarkdownTableRow(sepLine);
+  if (cells.length === 0) return null;
+  const aligns: TableAlign[] = [];
+  for (const cell of cells) {
+    const cleaned = cell.replace(/\s+/g, "");
+    if (!TABLE_SEP_CELL_RE.test(cleaned)) return null;
+    if (cleaned.startsWith(":") && cleaned.endsWith(":")) aligns.push("center");
+    else if (cleaned.endsWith(":")) aligns.push("right");
+    else aligns.push("left");
+  }
+  return aligns;
+}
+
+type MarkdownBlock =
+  | { kind: "line"; line: string }
+  | { kind: "spacer" }
+  | { kind: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] };
+
+function parseTextBlocks(part: string): MarkdownBlock[] {
+  const lines = part.split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const next = lines[i + 1];
+    if (line.includes("|") && typeof next === "string") {
+      const aligns = parseTableAlignments(next);
+      const headers = aligns ? splitMarkdownTableRow(line) : null;
+      if (aligns && headers && headers.length === aligns.length) {
+        const rows: string[][] = [];
+        i += 2;
+        while (i < lines.length) {
+          const rowLine = lines[i]!;
+          if (!rowLine.trim() || !rowLine.includes("|")) break;
+          const rawCells = splitMarkdownTableRow(rowLine);
+          while (rawCells.length < headers.length) rawCells.push("");
+          rows.push(rawCells.slice(0, headers.length));
+          i += 1;
+        }
+        blocks.push({ kind: "table", headers, aligns, rows });
+        continue;
+      }
+    }
+
+    if (!line.trim()) {
+      blocks.push({ kind: "spacer" });
+    } else {
+      blocks.push({ kind: "line", line });
+    }
+    i += 1;
+  }
+
+  return blocks;
 }
 
 /**
@@ -115,16 +212,72 @@ export function SimpleMarkdown({
 
         if (!part.trim()) return null;
 
-        const lines = part.split("\n");
+        const blocks = parseTextBlocks(part);
         return (
           <div key={idx} className="space-y-1">
-            {lines.map((line, lineIdx) => {
-              if (!line.trim()) {
-                return <div key={lineIdx} className="h-1" />;
+            {blocks.map((block, bIdx) => {
+              if (block.kind === "spacer") {
+                return <div key={bIdx} className="h-1" />;
+              }
+              if (block.kind === "table") {
+                return (
+                  <div
+                    key={bIdx}
+                    data-testid="markdown-table-wrap"
+                    className="my-2 w-full overflow-x-auto rounded-lg border border-[#233046] bg-[#0b101b]"
+                  >
+                    <table className="w-full border-collapse text-[12px] leading-snug text-left">
+                      <thead className="bg-[#121926] border-b border-[#233046]">
+                        <tr>
+                          {block.headers.map((head, cIdx) => {
+                            const align = block.aligns[cIdx] ?? "left";
+                            return (
+                              <th
+                                key={cIdx}
+                                className={`px-2.5 py-2 font-semibold text-[#eef2f8] whitespace-nowrap ${
+                                  align === "center"
+                                    ? "text-center"
+                                    : align === "right"
+                                      ? "text-right"
+                                      : "text-left"
+                                }`}
+                              >
+                                {renderInline(head, projectName, projectPath, onOpenFile, onPreviewPort)}
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1d283b]">
+                        {block.rows.map((row, rIdx) => (
+                          <tr key={rIdx} className="hover:bg-[#121926]/55">
+                            {row.map((cell, cIdx) => {
+                              const align = block.aligns[cIdx] ?? "left";
+                              return (
+                                <td
+                                  key={cIdx}
+                                  className={`px-2.5 py-2 text-[#d6e0f0] align-top ${
+                                    align === "center"
+                                      ? "text-center"
+                                      : align === "right"
+                                        ? "text-right"
+                                        : "text-left"
+                                  }`}
+                                >
+                                  {renderInline(cell, projectName, projectPath, onOpenFile, onPreviewPort)}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
               }
               return (
-                <p key={lineIdx} className="m-0">
-                  {renderInline(line, projectName, projectPath, onOpenFile, onPreviewPort)}
+                <p key={bIdx} className="m-0">
+                  {renderInline(block.line, projectName, projectPath, onOpenFile, onPreviewPort)}
                 </p>
               );
             })}
@@ -137,22 +290,28 @@ export function SimpleMarkdown({
 
 function PreviewPortButton({
   port,
+  path,
   onPreviewPort,
 }: {
   port: number;
-  onPreviewPort: (port: number) => void;
+  path: string;
+  onPreviewPort: (port: number, path?: string) => void;
 }) {
+  const normalizedPath = path && path.trim() ? (path.trim().startsWith("/") ? path.trim() : `/${path.trim()}`) : "/";
+  const displaySuffix = normalizedPath === "/" ? "" : normalizedPath;
+  const label = `Preview :${port}${displaySuffix}`;
   return (
     <button
       type="button"
       data-testid="markdown-preview-port-chip"
       data-preview-port={String(port)}
-      onClick={() => onPreviewPort(port)}
-      className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md bg-ok/15 border border-ok/40 text-[12px] font-mono text-ok hover:bg-ok/25 active:bg-ok/30 align-baseline whitespace-nowrap"
-      title={`Open /preview/${port}/ in Preview tab`}
+      data-preview-path={normalizedPath}
+      onClick={() => onPreviewPort(port, normalizedPath)}
+      className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-md bg-ok/15 border border-ok/40 text-[12px] font-mono text-ok hover:bg-ok/25 active:bg-ok/30 align-baseline whitespace-nowrap max-w-[240px]"
+      title={`Open /preview/${port}${normalizedPath} in Preview tab`}
     >
       <Globe className="w-3 h-3 shrink-0" />
-      <span>Preview :{port}</span>
+      <span className="truncate">{label}</span>
     </button>
   );
 }
@@ -162,7 +321,7 @@ function renderInline(
   projectName?: string | null,
   projectPath?: string | null,
   onOpenFile?: (relPath: string) => void,
-  onPreviewPort?: (port: number) => void
+  onPreviewPort?: (port: number, path?: string) => void
 ): ReactNode[] {
   const tokenRe =
     /(\[[^\]]+\]\([^)\s]+\)|`[^`]+`|\*\*[^*]+\*\*|https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d{2,5}(?:\/[^\s)\],;!?]*)?)/gi;
@@ -182,12 +341,13 @@ function renderInline(
       if (linkMatch) {
         const label = linkMatch[1] ?? "";
         const href = linkMatch[2] ?? "";
-        const previewPort = extractPreviewPort(href);
-        if (previewPort !== null && onPreviewPort) {
+        const target = extractPreviewTarget(href);
+        if (target !== null && onPreviewPort) {
           nodes.push(
             <PreviewPortButton
               key={`p-${keyIdx++}`}
-              port={previewPort}
+              port={target.port}
+              path={target.path}
               onPreviewPort={onPreviewPort}
             />
           );
@@ -218,12 +378,13 @@ function renderInline(
     } else if (/^https?:\/\//i.test(tok)) {
       const cleanUrl = tok.replace(/[.,;:]+$/, "");
       const trailing = tok.slice(cleanUrl.length);
-      const previewPort = extractPreviewPort(cleanUrl);
-      if (previewPort !== null && onPreviewPort) {
+      const target = extractPreviewTarget(cleanUrl);
+      if (target !== null && onPreviewPort) {
         nodes.push(
           <PreviewPortButton
             key={`u-${keyIdx++}`}
-            port={previewPort}
+            port={target.port}
+            path={target.path}
             onPreviewPort={onPreviewPort}
           />
         );
@@ -235,12 +396,13 @@ function renderInline(
       }
     } else if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
       const codeText = tok.slice(1, -1);
-      const previewPort = extractPreviewPort(codeText);
-      if (previewPort !== null && onPreviewPort) {
+      const target = extractPreviewTarget(codeText);
+      if (target !== null && onPreviewPort) {
         nodes.push(
           <PreviewPortButton
             key={`cp-${keyIdx++}`}
-            port={previewPort}
+            port={target.port}
+            path={target.path}
             onPreviewPort={onPreviewPort}
           />
         );
