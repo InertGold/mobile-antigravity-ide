@@ -92,19 +92,15 @@ const FOCUS_RING_DANGER =
 
 function BrandMark() {
   return (
-    <div
-      className="instrument-mark flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px] bg-[#101723]"
+    <img
+      src={logoMarkUrl}
+      alt=""
       aria-hidden="true"
-    >
-      <img
-        src={logoMarkUrl}
-        alt=""
-        width={48}
-        height={48}
-        className="pointer-events-none h-full w-full select-none object-contain"
-        draggable={false}
-      />
-    </div>
+      width={50}
+      height={50}
+      className="pointer-events-none h-[50px] w-[50px] shrink-0 select-none object-contain"
+      draggable={false}
+    />
   );
 }
 
