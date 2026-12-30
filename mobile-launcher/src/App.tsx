@@ -990,8 +990,99 @@ export function App() {
   const workspaceHeading =
     codespace?.display_name || codespace?.name || "No workspace yet";
 
+  const advancedAccordion = (
+    <div>
+      <button
+        type="button"
+        onClick={() => setAdvancedOpen((prev) => !prev)}
+        aria-expanded={advancedOpen}
+        className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+      >
+        <span className="truncate">Advanced: Custom Client ID / Repo</span>
+        {advancedOpen ? (
+          <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+        ) : (
+          <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+        )}
+      </button>
+
+      {advancedOpen && (
+        <form
+          onSubmit={(e) => void handleSaveAdvanced(e)}
+          className="instrument-card mb-3 space-y-3 rounded-[10px] p-3.5"
+        >
+          <div>
+            <label
+              htmlFor="custom-client-id"
+              className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
+            >
+              GitHub OAuth Client ID (public)
+            </label>
+            <input
+              id="custom-client-id"
+              name="clientId"
+              type="text"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={getDefaultClientId()}
+              value={clientIdDraft}
+              onChange={(e) => setClientIdDraft(e.target.value)}
+              className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="custom-repo"
+              className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
+            >
+              Devbox Repository (owner/repo)
+            </label>
+            <input
+              id="custom-repo"
+              name="targetRepo"
+              type="text"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={DEFAULT_TARGET_REPO}
+              value={repoDraft}
+              onChange={(e) => setRepoDraft(e.target.value)}
+              className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            />
+          </div>
+
+          {settingsMessage && (
+            <p aria-live="polite" className="text-[12px] text-[#94a3b8]">
+              {settingsMessage}
+            </p>
+          )}
+
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              className={`min-h-[44px] flex-1 rounded-[6px] border border-[rgba(255,255,255,0.14)] bg-[#172132] px-3 py-2 text-[13px] font-semibold text-[#f1f5f9] hover:bg-[#1e2b40] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleResetAdvanced()}
+              className={`min-h-[44px] rounded-[6px] border border-[rgba(255,255,255,0.08)] bg-transparent px-4 py-2 text-[13px] font-medium text-[#94a3b8] hover:border-[rgba(255,255,255,0.14)] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            >
+              Reset
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+
   return (
-    <div className="pt-safe pb-safe flex min-h-[100dvh] w-full flex-col bg-[#090d16] text-[#f1f5f9]">
+    <div className="pt-safe pb-safe flex min-h-dvh w-full flex-col bg-[#090d16] text-[#f1f5f9]">
       <main className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-5">
         <header className="pb-5 pt-2">
           <div className="flex items-center gap-3">
@@ -1053,7 +1144,7 @@ export function App() {
         )}
 
         {screen === "welcome" && (
-          <section className="flex flex-1 flex-col">
+          <section className="flex flex-col">
             <h2 className="text-balance text-[21px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]">
               Your cloud devbox, on your phone.
             </h2>
@@ -1135,11 +1226,15 @@ export function App() {
                 <span>Token stays on device · $0 hosting</span>
               </p>
             </div>
+
+            <div className="mt-6 border-y border-[rgba(255,255,255,0.08)]">
+              {advancedAccordion}
+            </div>
           </section>
         )}
 
         {screen === "device" && deviceData && (
-          <section className="flex flex-1 flex-col">
+          <section className="flex flex-col">
             <h2 className="text-balance text-[20px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]">
               Authorize this device
             </h2>
@@ -1240,11 +1335,15 @@ export function App() {
             >
               Cancel
             </button>
+
+            <div className="mt-5 border-y border-[rgba(255,255,255,0.08)]">
+              {advancedAccordion}
+            </div>
           </section>
         )}
 
         {screen === "dashboard" && (
-          <section className="flex flex-1 flex-col">
+          <section className="flex flex-col">
             <div className="instrument-well flex items-center justify-between gap-2 rounded-[10px] py-1 pl-3 pr-1">
               <div className="flex min-w-0 items-center gap-2.5">
                 {user?.avatar_url && !avatarFailed ? (
@@ -1472,136 +1571,51 @@ export function App() {
               )}
             </div>
 
-            <div className="mt-5 border-t border-[rgba(255,255,255,0.08)]">
-              <button
-                type="button"
-                onClick={() =>
-                  setSetupNotesToggle((prev) => !(prev ?? (hasLoadedDashboard && codespace === null)))
-                }
-                aria-expanded={isSetupNotesExpanded}
-                className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-              >
-                <span>Setup notes</span>
-                {isSetupNotesExpanded ? (
-                  <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
-                ) : (
-                  <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
-                )}
-              </button>
+            <div className="mt-5 divide-y divide-[rgba(255,255,255,0.08)] border-y border-[rgba(255,255,255,0.08)]">
+              <div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSetupNotesToggle((prev) => !(prev ?? (hasLoadedDashboard && codespace === null)))
+                  }
+                  aria-expanded={isSetupNotesExpanded}
+                  className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+                >
+                  <span>Setup notes</span>
+                  {isSetupNotesExpanded ? (
+                    <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+                  ) : (
+                    <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+                  )}
+                </button>
 
-              {isSetupNotesExpanded && (
-                <div className="pb-3.5 text-[13px] leading-relaxed text-[#94a3b8]">
-                  <p>
-                    First time opening the IDE? Sign in with Google from the
-                    banner inside the workspace.
-                  </p>
-                  <p className="mt-1.5 text-[12px] text-[#7c8aa0]">
-                    If port{" "}
-                    <span className="font-mono tabular-nums text-[#94a3b8]">
-                      :{IDE_PORT}
-                    </span>{" "}
-                    is still booting right after waking, wait a few seconds and
-                    refresh the page.
-                  </p>
-                </div>
-              )}
+                {isSetupNotesExpanded && (
+                  <div className="pb-3.5 text-[13px] leading-relaxed text-[#94a3b8]">
+                    <p>
+                      First time opening the IDE? Sign in with Google from the
+                      banner inside the workspace.
+                    </p>
+                    <p className="mt-1.5 text-[12px] text-[#7c8aa0]">
+                      If port{" "}
+                      <span className="font-mono tabular-nums text-[#94a3b8]">
+                        :{IDE_PORT}
+                      </span>{" "}
+                      is still booting right after waking, wait a few seconds and
+                      refresh the page.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {advancedAccordion}
             </div>
           </section>
         )}
 
-        <footer className="mt-auto pt-5">
-          <div className="border-y border-[rgba(255,255,255,0.08)]">
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen((prev) => !prev)}
-              aria-expanded={advancedOpen}
-              className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-            >
-              <span className="truncate">Advanced: Custom Client ID / Repo</span>
-              {advancedOpen ? (
-                <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
-              ) : (
-                <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
-              )}
-            </button>
-
-            {advancedOpen && (
-              <form
-                onSubmit={(e) => void handleSaveAdvanced(e)}
-                className="instrument-card mb-3 space-y-3 rounded-[10px] p-3.5"
-              >
-                <div>
-                  <label
-                    htmlFor="custom-client-id"
-                    className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
-                  >
-                    GitHub OAuth Client ID (public)
-                  </label>
-                  <input
-                    id="custom-client-id"
-                    name="clientId"
-                    type="text"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    placeholder={getDefaultClientId()}
-                    value={clientIdDraft}
-                    onChange={(e) => setClientIdDraft(e.target.value)}
-                    className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="custom-repo"
-                    className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
-                  >
-                    Devbox Repository (owner/repo)
-                  </label>
-                  <input
-                    id="custom-repo"
-                    name="targetRepo"
-                    type="text"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    placeholder={DEFAULT_TARGET_REPO}
-                    value={repoDraft}
-                    onChange={(e) => setRepoDraft(e.target.value)}
-                    className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-                  />
-                </div>
-
-                {settingsMessage && (
-                  <p aria-live="polite" className="text-[12px] text-[#94a3b8]">
-                    {settingsMessage}
-                  </p>
-                )}
-
-                <div className="flex gap-2">
-                  <button
-                    type="submit"
-                    className={`min-h-[44px] flex-1 rounded-[6px] border border-[rgba(255,255,255,0.14)] bg-[#172132] px-3 py-2 text-[13px] font-semibold text-[#f1f5f9] hover:bg-[#1e2b40] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-                  >
-                    Save
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleResetAdvanced()}
-                    className={`min-h-[44px] rounded-[6px] border border-[rgba(255,255,255,0.08)] bg-transparent px-4 py-2 text-[13px] font-medium text-[#94a3b8] hover:border-[rgba(255,255,255,0.14)] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
-                  >
-                    Reset
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-
+        <footer className="mt-auto pt-6">
           <nav
             aria-label="Project links"
-            className="mt-2 flex flex-wrap items-center justify-center gap-x-1 text-[12px] font-medium text-[#94a3b8]"
+            className="flex flex-wrap items-center justify-center gap-x-1 text-[12px] font-medium text-[#94a3b8]"
           >
             <a
               href={REPO_LINKS.github}
@@ -1647,8 +1661,8 @@ export function App() {
             </a>
           </nav>
 
-          <p className="mt-0.5 text-center font-mono text-[11px] leading-snug text-[#7c8aa0]">
-            Built by @InertGold · Your Cloud, Your Keys · MIT
+          <p className="mt-0.5 whitespace-nowrap text-center font-mono text-[11px] leading-snug text-[#7c8aa0]">
+            Built by @InertGold · MIT
           </p>
         </footer>
       </main>
