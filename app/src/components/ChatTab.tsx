@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Code2,
   FileText,
+  MessageSquare,
   MessageSquarePlus,
   RefreshCw,
   RotateCcw,
@@ -29,6 +32,25 @@ import { useIdeStore } from "../store/useIdeStore.ts";
 import type { CheckpointRecord, PermissionRequestPayload } from "../types.ts";
 import { RewindSheet } from "./RewindSheet.tsx";
 import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
+
+export function formatSessionTitle(title: string | null | undefined): string {
+  const trimmed = title?.trim();
+  if (!trimmed || /^session\s+[0-9a-f]{4,}$/i.test(trimmed)) {
+    return "New Chat";
+  }
+  return trimmed;
+}
+
+function formatThreadTime(updatedAt: number): string {
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - updatedAt) / 1000));
+  if (deltaSec < 60) return "Just now";
+  const deltaMin = Math.floor(deltaSec / 60);
+  if (deltaMin < 60) return `${deltaMin}m ago`;
+  const deltaHr = Math.floor(deltaMin / 60);
+  if (deltaHr < 24) return `${deltaHr}h ago`;
+  return new Date(updatedAt).toLocaleDateString([], { month: "short", day: "numeric" });
+}
 
 function optionStyle(kind: string): string {
   if (kind === "allow_once" || kind === "allow_always") {
@@ -100,6 +122,21 @@ export function ChatTab() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<CheckpointRecord | null>(null);
+  const [chatsSheetOpen, setChatsSheetOpen] = useState(false);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+
+  useEffect(() => {
+    if (!chatsSheetOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setChatsSheetOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [chatsSheetOpen]);
 
   const view = useMemo(() => deriveSessionView(events), [events]);
   const pendingPermissions = useMemo(
@@ -161,27 +198,31 @@ export function ChatTab() {
 
   return (
     <div className="flex flex-col h-full w-full min-h-0 overflow-hidden">
-      {/* Compact Session Strip */}
-      <div className="shrink-0 h-10 px-3 bg-surface/60 border-b border-line flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+      {/* Compact Chat Thread Switcher Strip */}
+      <div className="shrink-0 min-h-[48px] px-2.5 py-1 bg-surface/60 border-b border-line flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           {sessions.length > 0 ? (
-            <select
-              aria-label="Active session"
-              value={activeSessionId ?? ""}
-              onChange={(e) => {
-                if (e.target.value) void selectSession(e.target.value);
-              }}
-              className="h-7 max-w-full rounded-lg bg-elevated border border-line px-2 text-[11.5px] text-ink truncate focus:outline-none focus:border-accent"
+            <button
+              type="button"
+              onClick={() => setChatsSheetOpen(true)}
+              data-testid="chat-thread-switcher"
+              aria-label="Switch chat thread"
+              aria-haspopup="dialog"
+              aria-expanded={chatsSheetOpen}
+              className="h-10 max-w-full px-2.5 rounded-full bg-[#121926] border border-[#2a3952] hover:border-accent/50 flex items-center gap-1.5 text-left transition-colors min-w-0"
             >
-              {sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title || `Session ${s.id.slice(0, 6)}`}
-                </option>
-              ))}
-            </select>
+              <MessageSquare className="w-3.5 h-3.5 text-accent shrink-0" />
+              <span className="text-[12px] font-medium text-[#eef2f8] truncate">
+                {formatSessionTitle(activeSession?.title)}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#6c7d97] shrink-0" />
+            </button>
           ) : (
-            <span className="text-[11.5px] text-ink-muted truncate">
-              {activeProjectId ? "Ready for new chat" : "Select a project"}
+            <span className="inline-flex items-center gap-1.5 text-[12px] text-ink-muted truncate px-1">
+              <MessageSquare className="w-3.5 h-3.5 text-ink-dim shrink-0" />
+              <span className="truncate">
+                {activeProjectId ? "New Chat" : "Select a folder"}
+              </span>
             </span>
           )}
           {sessionStatus === "running" && pendingPermissions.length === 0 && (
@@ -202,11 +243,11 @@ export function ChatTab() {
             disabled={!activeProjectId}
             onClick={() => setArtifactsOpen(true)}
             data-testid="open-artifacts-btn"
-            className="h-7 px-2 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
+            className="h-10 px-2.5 rounded-xl bg-elevated border border-line hover:border-line-strong text-[11.5px] font-medium text-ink-muted hover:text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
             title="Artifacts & Docs"
           >
-            <FileText className="w-3.5 h-3.5 text-accent" />
-            Artifacts
+            <FileText className="w-3.5 h-3.5 text-accent shrink-0" />
+            <span className="hidden min-[400px]:inline">Artifacts</span>
           </button>
 
           <button
@@ -214,13 +255,113 @@ export function ChatTab() {
             disabled={!activeProjectId || sessionBusy}
             onClick={() => void startNewSession()}
             data-testid="new-session-btn"
-            className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11.5px] font-medium text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
+            className="h-10 px-2.5 rounded-xl bg-elevated border border-line hover:border-accent/50 text-[11.5px] font-medium text-ink flex items-center gap-1.5 shrink-0 whitespace-nowrap disabled:opacity-40"
           >
-            <MessageSquarePlus className="w-3.5 h-3.5 text-accent" />
-            New
+            <MessageSquarePlus className="w-3.5 h-3.5 text-accent shrink-0" />
+            New Chat
           </button>
         </div>
       </div>
+
+      {chatsSheetOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Chats in ${activeProject?.name || "project"}`}
+            data-testid="chat-threads-sheet"
+            onClick={() => setChatsSheetOpen(false)}
+          >
+            <div
+              className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-[#0b101b] border border-[#233046] shadow-2xl overflow-hidden max-h-[78dvh] flex flex-col pb-safe"
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="flex justify-center pt-2.5 pb-1 shrink-0 sm:hidden">
+                <span className="w-9 h-1 rounded-full bg-[#2a3952]" />
+              </div>
+
+              <div className="px-4 py-3 border-b border-[#1d283b] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <MessageSquare className="w-4 h-4 text-accent shrink-0" />
+                  <h2 className="text-[15px] font-semibold text-[#eef2f8] truncate">
+                    Chats in {activeProject?.name || "Project"}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setChatsSheetOpen(false)}
+                  className="h-9 w-9 rounded-lg flex items-center justify-center text-[#98a8c0] hover:text-[#eef2f8] hover:bg-[#182233] shrink-0"
+                  aria-label="Close chats sheet"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 overflow-y-auto flex-1 min-h-0 space-y-1.5">
+                <button
+                  type="button"
+                  disabled={!activeProjectId || sessionBusy}
+                  onClick={() => {
+                    setChatsSheetOpen(false);
+                    void startNewSession();
+                  }}
+                  data-testid="sheet-new-chat-btn"
+                  className="w-full min-h-[46px] px-3.5 rounded-xl bg-accent-dim hover:bg-accent text-white text-[13.5px] font-semibold flex items-center justify-center gap-2 transition-colors mb-2 disabled:opacity-40"
+                >
+                  <MessageSquarePlus className="w-4 h-4 shrink-0" />
+                  New Chat
+                </button>
+
+                {sessions.map((s) => {
+                  const selected = s.id === activeSessionId;
+                  const title = formatSessionTitle(s.title);
+                  const when = formatThreadTime(s.updated_at);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      data-testid={`chat-thread-row-${s.id}`}
+                      onClick={() => {
+                        setChatsSheetOpen(false);
+                        void selectSession(s.id);
+                      }}
+                      className={`w-full min-h-[52px] px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors ${
+                        selected
+                          ? "bg-[#121926] border-accent/45 text-[#eef2f8]"
+                          : "bg-[#0f1623] border-[#1d283b] hover:bg-[#162032] text-[#d6e0f0]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <MessageSquare
+                          className={`w-4 h-4 shrink-0 ${
+                            selected ? "text-accent" : "text-[#6c7d97]"
+                          }`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13.5px] font-medium truncate">
+                            {title}
+                          </div>
+                          <div className="text-[11px] text-[#6c7d97] flex items-center gap-1.5">
+                            {when && <span>{when}</span>}
+                            {s.status === "awaiting_approval" && (
+                              <span className="text-warn font-medium">· Approval needed</span>
+                            )}
+                            {s.status === "running" && (
+                              <span className="text-accent font-medium">· Working</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {selected && <Check className="w-4 h-4 text-accent shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* Scrollable Message & Event Feed */}
       <div

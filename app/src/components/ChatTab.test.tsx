@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PermissionApprovalCard, PermissionResyncBar } from "./ChatTab.tsx";
+import {
+  ChatTab,
+  formatSessionTitle,
+  PermissionApprovalCard,
+  PermissionResyncBar,
+} from "./ChatTab.tsx";
 
 describe("ChatTab sticky permission approval bar", () => {
   test("renders Allow, Allow for Session, and Deny buttons plus Daemon badge for IsDaemon CommandLine payloads", () => {
@@ -85,5 +90,18 @@ describe("ChatTab sticky permission approval bar", () => {
     expect(html).toContain('data-testid="perm-fallback-cancel-btn"');
     expect(html).toContain("Re-sync");
     expect(html).toContain("Cancel");
+  });
+
+  test("formats empty or raw hex session titles as New Chat and removes native select", () => {
+    expect(formatSessionTitle(null)).toBe("New Chat");
+    expect(formatSessionTitle("")).toBe("New Chat");
+    expect(formatSessionTitle("   ")).toBe("New Chat");
+    expect(formatSessionTitle("Session a1b2c3")).toBe("New Chat");
+    expect(formatSessionTitle("Session 9f0e1d2c")).toBe("New Chat");
+    expect(formatSessionTitle("Fix mobile header")).toBe("Fix mobile header");
+
+    const html = renderToStaticMarkup(<ChatTab />);
+    expect(html).not.toContain("<select");
+    expect(html).toContain("New Chat");
   });
 });
