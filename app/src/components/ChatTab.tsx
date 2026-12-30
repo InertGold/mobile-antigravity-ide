@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Code2,
+  FileText,
   MessageSquarePlus,
   RotateCcw,
   Send,
@@ -66,6 +68,7 @@ export function ChatTab() {
   const sendPermissionResponse = useIdeStore((s) => s.sendPermissionResponse);
   const cancelTurn = useIdeStore((s) => s.cancelTurn);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
+  const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
   const openFile = useIdeStore((s) => s.openFile);
   const rewindSession = useIdeStore((s) => s.rewindSession);
 
@@ -139,16 +142,30 @@ export function ChatTab() {
           )}
         </div>
 
-        <button
-          type="button"
-          disabled={!activeProjectId || sessionBusy}
-          onClick={() => void startNewSession()}
-          data-testid="new-session-btn"
-          className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11.5px] font-medium text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
-        >
-          <MessageSquarePlus className="w-3.5 h-3.5 text-accent" />
-          New
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={!activeProjectId}
+            onClick={() => setArtifactsOpen(true)}
+            data-testid="open-artifacts-btn"
+            className="h-7 px-2 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
+            title="Artifacts & Docs"
+          >
+            <FileText className="w-3.5 h-3.5 text-accent" />
+            Artifacts
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeProjectId || sessionBusy}
+            onClick={() => void startNewSession()}
+            data-testid="new-session-btn"
+            className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11.5px] font-medium text-ink flex items-center gap-1 shrink-0 disabled:opacity-40"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5 text-accent" />
+            New
+          </button>
+        </div>
       </div>
 
       {/* Scrollable Message & Event Feed */}
@@ -305,7 +322,7 @@ export function ChatTab() {
           <div
             data-testid="composer-context-chip"
             className={`mb-2 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border ${
-              codeContext.kind === "process_error"
+              codeContext.kind === "process_error" || codeContext.kind === "browser_error"
                 ? "bg-err/10 border-err/35"
                 : "bg-accent/10 border-accent/30"
             }`}
@@ -313,15 +330,19 @@ export function ChatTab() {
             <div className="flex items-center gap-1.5 min-w-0">
               {codeContext.kind === "process_error" ? (
                 <Terminal className="w-3.5 h-3.5 text-err shrink-0" />
+              ) : codeContext.kind === "browser_error" ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-err shrink-0" />
               ) : (
                 <Code2 className="w-3.5 h-3.5 text-accent shrink-0" />
               )}
               <span
                 className={`text-[11.5px] font-mono truncate ${
-                  codeContext.kind === "process_error" ? "text-err" : "text-accent"
+                  codeContext.kind === "process_error" || codeContext.kind === "browser_error"
+                    ? "text-err"
+                    : "text-accent"
                 }`}
               >
-                {codeContext.kind === "process_error"
+                {codeContext.kind === "process_error" || codeContext.kind === "browser_error"
                   ? codeContext.title || codeContext.filePath
                   : `${codeContext.filePath}:${codeContext.startLine}-${codeContext.endLine}`}
               </span>

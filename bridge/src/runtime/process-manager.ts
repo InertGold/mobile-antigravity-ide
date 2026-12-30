@@ -692,6 +692,19 @@ export class ProcessManager {
     };
   }
 
+  async stopProject(projectName: string): Promise<number> {
+    const matches = Array.from(this.processes.values()).filter((p) => p.project === projectName);
+    let stoppedCount = 0;
+    for (const entry of matches) {
+      if (entry.status === "running") {
+        await this.stop(entry.id).catch(() => undefined);
+        stoppedCount += 1;
+      }
+      this.processes.delete(entry.id);
+    }
+    return stoppedCount;
+  }
+
   async shutdown(): Promise<void> {
     const running = Array.from(this.processes.values()).filter((p) => p.status === "running");
     await Promise.allSettled(running.map((p) => this.stop(p.id)));

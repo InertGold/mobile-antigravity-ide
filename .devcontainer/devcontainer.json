@@ -1,9 +1,6 @@
 {
   "name": "Antigravity Mobile IDE",
-  "build": {
-    "dockerfile": "../docker/Dockerfile",
-    "context": ".."
-  },
+  "image": "ghcr.io/inertgold/mobile-antigravity-ide-devbox:latest",
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": {}
   },

@@ -11,17 +11,21 @@ import {
   Save,
   Server,
   Settings,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
   deleteRuleConfig,
+  deleteSkillConfig,
   fetchEnvConfig,
   fetchMcpConfig,
   fetchRulesConfig,
+  fetchSkillsConfig,
   saveEnvConfig,
   saveMcpConfig,
   saveRuleConfig,
+  saveSkillConfig,
 } from "../lib/api.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
 import type {
@@ -31,6 +35,7 @@ import type {
   McpConfig,
   McpServerEntry,
   RuleFileRecord,
+  SkillFileRecord,
 } from "../types.ts";
 
 const ENV_FILES: AllowedEnvFile[] = [".env", ".env.local", ".env.example"];
@@ -105,13 +110,14 @@ export function ConfigSheet() {
           </div>
         </div>
 
-        {/* 3-Tab Segmented Switch */}
+        {/* 4-Tab Segmented Switch */}
         <div className="shrink-0 px-3 py-2 border-b border-line bg-surface">
-          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-canvas border border-line">
+          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-xl bg-canvas border border-line">
             {(
               [
                 { id: "env", label: ".env", icon: KeyRound },
                 { id: "rules", label: "Rules", icon: FileCode2 },
+                { id: "skills", label: "Skills", icon: Sparkles },
                 { id: "mcp", label: "MCP", icon: Server },
               ] as const
             ).map((item) => {
@@ -123,11 +129,11 @@ export function ConfigSheet() {
                   type="button"
                   data-testid={`config-tab-${item.id}`}
                   onClick={() => setTab(item.id)}
-                  className={`h-8 rounded-lg flex items-center justify-center gap-1.5 text-[12px] font-medium transition-colors ${
+                  className={`h-8 rounded-lg flex items-center justify-center gap-1 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
                     active ? "bg-elevated text-ink shadow-sm" : "text-ink-muted hover:text-ink"
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
                   {item.label}
                 </button>
               );
@@ -139,6 +145,7 @@ export function ConfigSheet() {
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {tab === "env" && <EnvTab projectName={activeProject?.name ?? null} />}
           {tab === "rules" && <RulesTab projectName={activeProject?.name ?? null} />}
+          {tab === "skills" && <SkillsTab projectName={activeProject?.name ?? null} />}
           {tab === "mcp" && <McpTab />}
         </div>
       </div>
@@ -602,6 +609,243 @@ function RulesTab({ projectName }: { projectName: string | null }) {
         >
           <Save className="w-3.5 h-3.5" />
           {saving ? "Saving…" : "Save Rule"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ==================== SKILLS TAB ====================
+
+function SkillsTab({ projectName }: { projectName: string | null }) {
+  const showToast = useIdeStore((s) => s.showToast);
+  const [skills, setSkills] = useState<SkillFileRecord[]>([]);
+  const [selectedName, setSelectedName] = useState<string>("");
+  const [draft, setDraft] = useState("");
+  const [newSkillName, setNewSkillName] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!projectName) return;
+    setLoading(true);
+    try {
+      const list = await fetchSkillsConfig(projectName);
+      setSkills(list);
+      setConfirmDelete(false);
+      setSelectedName((cur) => {
+        const match = list.find((s) => s.name === cur) ?? list[0];
+        if (match) {
+          setDraft(match.content);
+          return match.name;
+        }
+        setDraft("");
+        return "";
+      });
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to load skills");
+    } finally {
+      setLoading(false);
+    }
+  }, [projectName, showToast]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!projectName) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6 text-[12.5px] text-ink-muted">
+        Select a project to manage agent skills.
+      </div>
+    );
+  }
+
+  const selectSkill = (name: string) => {
+    setSelectedName(name);
+    setConfirmDelete(false);
+    const found = skills.find((s) => s.name === name);
+    setDraft(found?.content ?? "");
+  };
+
+  const handleCreateSkill = () => {
+    const cleaned = newSkillName.trim().replace(/[^a-zA-Z0-9._-]/g, "-");
+    if (!cleaned) return;
+    setNewSkillName("");
+    setSelectedName(cleaned);
+    setConfirmDelete(false);
+    const existing = skills.find((s) => s.name === cleaned);
+    setDraft(
+      existing?.content ??
+        `---\nname: ${cleaned}\ndescription: Describe when Antigravity should use this skill.\n---\n\n# ${cleaned}\n\nInstructions for the agent...\n`
+    );
+  };
+
+  const handleSave = async () => {
+    if (!selectedName.trim()) return;
+    setSaving(true);
+    try {
+      const saved = await saveSkillConfig(projectName, selectedName, draft);
+      setSkills((prev) => {
+        const others = prev.filter((s) => s.name !== saved.name);
+        return [...others, saved].sort((a, b) => a.name.localeCompare(b.name));
+      });
+      showToast("ok", `Saved skill ${saved.name}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to save skill");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!selectedName) return;
+    try {
+      await deleteSkillConfig(projectName, selectedName);
+      setConfirmDelete(false);
+      showToast("ok", `Deleted skill ${selectedName}`);
+      await load();
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to delete skill");
+    }
+  };
+
+  const existsOnDisk = skills.some((s) => s.name === selectedName);
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
+      {/* Skill selector & quick create */}
+      <div className="shrink-0 p-3 border-b border-line space-y-2">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {skills.length === 0 && !selectedName && !loading ? (
+            <span className="text-[11px] text-ink-dim">
+              No skills under .agent/skills/ yet
+            </span>
+          ) : (
+            skills.map((s) => (
+              <button
+                key={s.name}
+                type="button"
+                data-testid={`skill-pill-${s.name}`}
+                onClick={() => selectSkill(s.name)}
+                className={`h-7 px-2.5 rounded-lg border text-[11.5px] font-mono shrink-0 ${
+                  selectedName === s.name
+                    ? "bg-accent/15 border-accent/40 text-accent"
+                    : "bg-canvas border-line text-ink-muted hover:text-ink"
+                }`}
+              >
+                {s.name}
+              </button>
+            ))
+          )}
+          {selectedName && !existsOnDisk && (
+            <span className="h-7 px-2.5 rounded-lg border bg-accent/15 border-accent/40 text-accent text-[11.5px] font-mono shrink-0 flex items-center">
+              {selectedName} *
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            value={newSkillName}
+            onChange={(e) => setNewSkillName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleCreateSkill();
+            }}
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            placeholder="New skill name (e.g. deploy-check)"
+            data-testid="new-skill-input"
+            className="flex-1 h-8 px-2.5 rounded-lg bg-canvas border border-line focus:border-accent focus:outline-none text-[12px] font-mono text-ink placeholder:text-ink-dim"
+          />
+          <button
+            type="button"
+            disabled={!newSkillName.trim()}
+            onClick={handleCreateSkill}
+            data-testid="new-skill-btn"
+            className="h-8 px-2.5 rounded-lg bg-elevated border border-line text-[11.5px] font-medium text-accent disabled:opacity-40 shrink-0 flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Delete Confirm */}
+      {confirmDelete && selectedName && (
+        <div className="shrink-0 mx-3 mt-2 px-3 py-2 rounded-xl bg-err/10 border border-err/40 flex items-center justify-between gap-2 text-[11.5px] text-err">
+          <span className="truncate">Delete skill {selectedName}?</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(false)}
+              className="h-7 px-2 rounded-lg bg-canvas border border-line text-ink text-[11px]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              data-testid="skill-delete-confirm-btn"
+              onClick={() => void handleDelete()}
+              className="h-7 px-2 rounded-lg bg-err text-[#1e0505] font-semibold text-[11px]"
+            >
+              Delete
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Markdown Editor */}
+      {selectedName ? (
+        <div className="flex-1 min-h-0 p-3 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-[10.5px] font-mono text-ink-dim">
+            <span className="truncate">.agent/skills/{selectedName}/SKILL.md</span>
+            <span>{loading ? "Loading…" : existsOnDisk ? "Saved" : "New skill"}</span>
+          </div>
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-testid="skill-editor-textarea"
+            placeholder="---\nname: my-skill\ndescription: ...\n---"
+            className="flex-1 min-h-0 w-full resize-none rounded-xl bg-canvas border border-line focus:border-accent focus:outline-none p-3 font-mono text-[12px] leading-relaxed text-ink placeholder:text-ink-dim"
+          />
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-[12px] text-ink-muted">
+          <Sparkles className="w-6 h-6 text-ink-dim mb-2" />
+          <p>Enter a skill name above to create <code className="font-mono">.agent/skills/&lt;name&gt;/SKILL.md</code>.</p>
+        </div>
+      )}
+
+      <div className="shrink-0 px-3 py-2.5 border-t border-line bg-elevated/50 flex items-center justify-between gap-2">
+        {existsOnDisk ? (
+          <button
+            type="button"
+            data-testid="skill-delete-btn"
+            onClick={() => setConfirmDelete(true)}
+            className="h-8 px-2.5 rounded-lg bg-err/15 border border-err/35 text-err text-[11.5px] font-medium flex items-center gap-1"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Delete
+          </button>
+        ) : (
+          <span />
+        )}
+        <button
+          type="button"
+          disabled={saving || !selectedName}
+          onClick={() => void handleSave()}
+          data-testid="skill-save-btn"
+          className="h-8 px-3.5 rounded-lg bg-accent-dim text-white text-[12px] font-semibold hover:bg-accent disabled:opacity-50 flex items-center gap-1.5"
+        >
+          <Save className="w-3.5 h-3.5" />
+          {saving ? "Saving…" : "Save Skill"}
         </button>
       </div>
     </div>

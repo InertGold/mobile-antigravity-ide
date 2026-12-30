@@ -1,8 +1,8 @@
 import { Hono } from "hono";
 import { serveStatic, upgradeWebSocket } from "@hono/bun";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, extname, join, relative, sep } from "node:path";
 import { AcpSessionManager, BridgeSessionError } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
 import { AgyAuthFlowManager, AuthFlowError } from "./cli/auth-flow.ts";
@@ -18,6 +18,7 @@ import {
 } from "./fs/jail.ts";
 import { CheckpointNotFoundError, ShadowCheckpointManager } from "./git/checkpoints.ts";
 import { GitServiceError, JailedGitService } from "./git/service.ts";
+import { PreviewErrorBuffer, renderPreviewCaptureScript } from "./runtime/preview-errors.ts";
 import { ProcessManager, ProcessManagerError } from "./runtime/process-manager.ts";
 import {
   AuthLoginCancelRequestSchema,
@@ -28,17 +29,21 @@ import {
   CreateSessionRequestSchema,
   DeleteFileRequestSchema,
   DeleteRuleRequestSchema,
+  DeleteSkillRequestSchema,
   GitBranchRequestSchema,
   GitCommitRequestSchema,
   GitProjectRefSchema,
   GitStageRequestSchema,
+  PreviewErrorInputSchema,
   ProjectNameSchema,
   PutEnvRequestSchema,
   PutFileRequestSchema,
   PutRuleRequestSchema,
+  PutSkillRequestSchema,
   RenameFileRequestSchema,
   StartProcessRequestSchema,
   WsClientMessageSchema,
+  type ArtifactRecord,
   type EventsPageResponse,
   type FileEntry,
   type HealthResponse,
@@ -49,6 +54,11 @@ const IGNORED_DIRS = new Set([".git", "node_modules"]);
 const MAX_LIST_DEPTH = 5;
 const DEFAULT_EVENTS_LIMIT = 500;
 const MAX_EVENTS_LIMIT = 2000;
+const MAX_ARTIFACTS = 100;
+const MAX_ARTIFACT_BYTES = 512 * 1024;
+const MAX_PREVIEW_ERROR_BODY_BYTES = 16 * 1024;
+const ARTIFACT_MD_EXTS = new Set([".md", ".markdown"]);
+const ARTIFACT_MMD_EXTS = new Set([".mmd", ".mermaid"]);
 
 export interface BridgeAppDeps {
   config: BridgeConfig;
@@ -61,6 +71,7 @@ export interface BridgeAppDeps {
   git: JailedGitService;
   processes: ProcessManager;
   configManager: ConfigManager;
+  previewErrors?: PreviewErrorBuffer;
 }
 
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number | null {
@@ -150,8 +161,21 @@ async function listDirectoryEntries(
 
 async function syncProjectsFromDisk(config: BridgeConfig, store: EventStore) {
   await mkdir(config.projectsRoot, { recursive: true });
-  const items = await readdir(config.projectsRoot, { withFileTypes: true });
 
+  // Auto-prune stale SQLite rows whose on-disk directories were manually removed or escaped projectsRoot
+  for (const row of store.listProjects()) {
+    try {
+      const realDir = await resolveProjectDir(config.projectsRoot, row.path);
+      const info = await stat(realDir);
+      if (!info.isDirectory()) {
+        store.deleteProject(row.id);
+      }
+    } catch {
+      store.deleteProject(row.id);
+    }
+  }
+
+  const items = await readdir(config.projectsRoot, { withFileTypes: true });
   for (const item of items) {
     if (item.name.startsWith(".")) continue;
     if (!item.isDirectory()) continue;
@@ -167,8 +191,87 @@ async function syncProjectsFromDisk(config: BridgeConfig, store: EventStore) {
   return store.listProjects();
 }
 
+function artifactKindFromExt(filePath: string): "markdown" | "mermaid" | null {
+  const ext = extname(filePath).toLowerCase();
+  if (ARTIFACT_MD_EXTS.has(ext)) return "markdown";
+  if (ARTIFACT_MMD_EXTS.has(ext)) return "mermaid";
+  return null;
+}
+
+async function listArtifactsForProject(projectRealRoot: string): Promise<ArtifactRecord[]> {
+  const results: ArtifactRecord[] = [];
+  const seen = new Set<string>();
+
+  const pushFile = async (
+    absPath: string,
+    source: ArtifactRecord["source"]
+  ): Promise<void> => {
+    if (results.length >= MAX_ARTIFACTS) return;
+    const relPath = relative(projectRealRoot, absPath).split(sep).join("/");
+    if (seen.has(relPath)) return;
+    const kind = artifactKindFromExt(relPath);
+    if (!kind) return;
+    const info = await lstat(absPath).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isFile() || info.size > MAX_ARTIFACT_BYTES) return;
+    seen.add(relPath);
+    results.push({
+      path: relPath,
+      name: relPath.split("/").pop() ?? relPath,
+      source,
+      kind,
+      size: info.size,
+      modifiedAt: info.mtime.toISOString(),
+    });
+  };
+
+  const walkDir = async (
+    absDir: string,
+    source: ArtifactRecord["source"],
+    maxDepth: number,
+    depth = 1
+  ): Promise<void> => {
+    if (results.length >= MAX_ARTIFACTS) return;
+    const dirInfo = await lstat(absDir).catch(() => null);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+    const entries = await readdir(absDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (results.length >= MAX_ARTIFACTS) break;
+      if (entry.isSymbolicLink()) continue;
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const itemAbs = join(absDir, entry.name);
+      if (entry.isDirectory() && depth < maxDepth) {
+        await walkDir(itemAbs, source, maxDepth, depth + 1);
+      } else if (entry.isFile()) {
+        await pushFile(itemAbs, source);
+      }
+    }
+  };
+
+  await walkDir(join(projectRealRoot, ".agent", "artifacts"), "artifact", 3);
+  await walkDir(join(projectRealRoot, "docs"), "docs", 2);
+
+  // Root *.md / *.mmd / *.mermaid
+  const rootEntries = await readdir(projectRealRoot, { withFileTypes: true }).catch(() => []);
+  rootEntries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of rootEntries) {
+    if (results.length >= MAX_ARTIFACTS) break;
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    await pushFile(join(projectRealRoot, entry.name), "root");
+  }
+
+  return results;
+}
+
+function setPreviewCorsHeaders(headerFn: (name: string, value: string) => void): void {
+  headerFn("Access-Control-Allow-Origin", "*");
+  headerFn("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  headerFn("Access-Control-Allow-Headers", "Content-Type");
+}
+
 export function createBridgeApp(deps: BridgeAppDeps): Hono {
   const { config, store, hub, sessions, cli, authFlow, checkpoints, git, processes, configManager } = deps;
+  const previewErrors = deps.previewErrors ?? new PreviewErrorBuffer();
   const app = new Hono();
 
   app.onError((err, c) => {
@@ -206,12 +309,33 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     return c.json({ error: safeMessage }, 500);
   });
 
+  async function resolveStoredProject(projectId: string) {
+    const project = store.getProjectById(projectId);
+    if (!project) {
+      throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+    }
+    try {
+      const realPath = await resolveProjectDir(config.projectsRoot, project.path);
+      const info = await stat(realPath);
+      if (!info.isDirectory()) {
+        store.deleteProject(project.id);
+        throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+      }
+      return { project, realPath };
+    } catch (err) {
+      if (err instanceof BridgeSessionError) throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR" || err instanceof PathJailError) {
+        store.deleteProject(project.id);
+        throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+      }
+      throw err;
+    }
+  }
+
   async function resolveProjectByRef(ref: { project?: string; projectId?: string }) {
     if (ref.projectId) {
-      const byId = store.getProjectById(ref.projectId);
-      if (!byId) throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
-      const realPath = await resolveProjectDir(config.projectsRoot, byId.path);
-      return { project: byId, realPath };
+      return resolveStoredProject(ref.projectId);
     }
 
     const nameParsed = ProjectNameSchema.safeParse(ref.project);
@@ -233,6 +357,44 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
 
     const project = store.upsertProject(nameParsed.data, realPath);
     return { project, realPath };
+  }
+
+  async function resolveDirectProjectDirForName(rawName: string): Promise<{ name: string; realProjectsRoot: string; realDir: string }> {
+    let decoded = rawName;
+    try {
+      decoded = decodeURIComponent(rawName);
+    } catch {
+      throw new PathJailError("Malformed project name encoding.", 400);
+    }
+    if (decoded.includes("/") || decoded.includes("\\") || decoded.includes("..") || decoded.includes("\0")) {
+      throw new PathJailError("Invalid project name.", 400);
+    }
+    const parsed = ProjectNameSchema.safeParse(decoded);
+    if (!parsed.success) {
+      throw new PathJailError("Invalid project name.", 400);
+    }
+    const realProjectsRoot = await realpath(config.projectsRoot);
+    const candidate = join(realProjectsRoot, parsed.data);
+    let info;
+    try {
+      info = await lstat(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+      }
+      throw err;
+    }
+    if (info.isSymbolicLink()) {
+      throw new PathJailError("Symlinked project directories are forbidden.", 403);
+    }
+    if (!info.isDirectory()) {
+      throw new BridgeSessionError("PROJECT_NOT_FOUND", "Project not found.", 404);
+    }
+    const realDir = await resolveProjectDir(realProjectsRoot, candidate);
+    if (dirname(realDir) !== realProjectsRoot) {
+      throw new PathJailError("Project path escapes projects root.", 403);
+    }
+    return { name: parsed.data, realProjectsRoot, realDir };
   }
 
   // Security headers for same-origin serving
@@ -269,6 +431,8 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     };
     return c.json(body);
   });
+
+  app.post("/api/keepalive", (c) => c.body(null, 204));
 
   app.get("/api/usage", async (c) => {
     try {
@@ -363,15 +527,104 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     return c.json({ project }, 201);
   });
 
+  app.get("/api/projects/:name/archive", async (c) => {
+    const { name, realProjectsRoot } = await resolveDirectProjectDirForName(c.req.param("name"));
+    const tarProc = Bun.spawn(
+      [
+        "tar",
+        "-cz",
+        "-C",
+        realProjectsRoot,
+        "--exclude=node_modules",
+        "--exclude=*/node_modules",
+        "--exclude=.next",
+        "--exclude=*/.next",
+        "--exclude=dist",
+        "--exclude=*/dist",
+        "--exclude=.venv",
+        "--exclude=*/.venv",
+        "--exclude=.env*",
+        "--exclude=*/.env*",
+        name,
+      ],
+      {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+
+    if (!tarProc.stdout || typeof tarProc.stdout === "number") {
+      try {
+        tarProc.kill();
+      } catch {
+        // ignore
+      }
+      return c.json({ error: "Failed to initialize archive stream." }, 500);
+    }
+
+    const safeFileName = `${name}.tar.gz`.replace(/[^a-zA-Z0-9._-]/g, "_");
+    c.req.raw.signal.addEventListener(
+      "abort",
+      () => {
+        try {
+          tarProc.kill();
+        } catch {
+          // ignore
+        }
+      },
+      { once: true }
+    );
+
+    return new Response(tarProc.stdout, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/gzip",
+        "Content-Disposition": `attachment; filename="${safeFileName}"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+
+  app.delete("/api/projects/:name", async (c) => {
+    const { name, realProjectsRoot, realDir } = await resolveDirectProjectDirForName(c.req.param("name"));
+    if (realDir === realProjectsRoot || dirname(realDir) !== realProjectsRoot) {
+      throw new PathJailError("Refusing to delete path outside projects root.", 403);
+    }
+
+    const stoppedProcesses = await processes.stopProject(name);
+    const matchingProject =
+      store.getProjectByPath(realDir) ??
+      store.listProjects().find((p) => p.name === name) ??
+      null;
+
+    if (matchingProject) {
+      const existingSessions = store.listSessions(matchingProject.id);
+      for (const sess of existingSessions) {
+        hub.closeSession(sess.id, 1001, "Project deleted");
+      }
+      await sessions.shutdownProject(matchingProject.id);
+      store.deleteProject(matchingProject.id);
+    }
+
+    await rm(realDir, { recursive: true, force: false });
+    await checkpoints.deleteProjectRepo(name).catch(() => undefined);
+    previewErrors.clear(name);
+
+    return c.json({
+      ok: true,
+      deleted: name,
+      stoppedProcesses,
+    });
+  });
+
   app.get("/api/files", async (c) => {
     const projectId = c.req.query("projectId");
     if (!projectId) {
       return c.json({ error: "Query parameter 'projectId' is required." }, 400);
     }
-    const project = store.getProjectById(projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(projectId);
 
     const relSubdir = c.req.query("path") ?? "";
     const depthRaw = c.req.query("depth");
@@ -381,7 +634,6 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     }
     const includeHidden = c.req.query("includeHidden") === "true";
 
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
     let resolved: { absPath: string; relPath: string; projectRealRoot: string };
     try {
       resolved = await resolveInProjectJail(projectRealRoot, relSubdir, {
@@ -419,12 +671,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     if (!projectId || !relPath) {
       return c.json({ error: "Query parameters 'projectId' and 'path' are required." }, 400);
     }
-    const project = store.getProjectById(projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
-
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(projectId);
     let resolved: { absPath: string; relPath: string };
     try {
       resolved = await resolveInProjectJail(projectRealRoot, relPath, {
@@ -468,12 +715,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       return c.json({ error: `Content exceeds maximum allowed size (${config.maxFileBytes} bytes).` }, 413);
     }
 
-    const project = store.getProjectById(parsed.data.projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
-
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(parsed.data.projectId);
     const resolved = await resolveInProjectJail(projectRealRoot, parsed.data.path, {
       allowEmpty: false,
       mustExist: false,
@@ -517,12 +759,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       return c.json({ error: `Content exceeds maximum allowed size (${config.maxFileBytes} bytes).` }, 413);
     }
 
-    const project = store.getProjectById(parsed.data.projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
-
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(parsed.data.projectId);
     const resolved = await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.path, {
       allowEmpty: false,
       mustExist: false,
@@ -595,12 +832,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       return c.json({ error: "Invalid file rename request.", details: parsed.error.issues }, 400);
     }
 
-    const project = store.getProjectById(parsed.data.projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
-
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(parsed.data.projectId);
     let fromResolved: { absPath: string; relPath: string };
     try {
       fromResolved = await resolveNoFollowInProjectJail(projectRealRoot, parsed.data.from, {
@@ -666,10 +898,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       relPath = parsed.data.path;
     }
 
-    const project = store.getProjectById(projectId);
-    if (!project) {
-      return c.json({ error: "Project not found." }, 404);
-    }
+    const { project, realPath: projectRealRoot } = await resolveStoredProject(projectId);
 
     // Explicitly check raw path for root or .git before filesystem lookups
     const rawTrimmed = relPath.trim();
@@ -677,7 +906,6 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       return c.json({ error: "Cannot delete project root." }, 403);
     }
 
-    const projectRealRoot = await resolveProjectDir(config.projectsRoot, project.path);
     let resolved: { absPath: string; relPath: string };
     try {
       resolved = await resolveNoFollowInProjectJail(projectRealRoot, relPath, {
@@ -818,6 +1046,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       return c.json({ error: "Invalid session request.", details: parsed.error.issues }, 400);
     }
 
+    await resolveStoredProject(parsed.data.projectId);
     const session = await sessions.createOrResumeSession(parsed.data);
     return c.json({ session }, 201);
   });
@@ -1148,6 +1377,194 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     }
     const result = await configManager.writeMcpConfig(rawBody);
     return c.json(result);
+  });
+
+  // ---------- v1.1: Project Skills API (.agent/skills/<name>/SKILL.md) ----------
+
+  app.get("/api/config/skills", async (c) => {
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const skills = await configManager.listSkills(parsedProject.data);
+    return c.json({ project: parsedProject.data, skills });
+  });
+
+  app.put("/api/config/skills", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = PutSkillRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => i.message).join("; ");
+      const isTraversal =
+        rawBody &&
+        typeof rawBody === "object" &&
+        "name" in rawBody &&
+        typeof (rawBody as { name?: unknown }).name === "string" &&
+        ((rawBody as { name: string }).name.includes("..") ||
+          (rawBody as { name: string }).name.includes("/") ||
+          (rawBody as { name: string }).name.includes("\\"));
+      return c.json({ error: msg }, isTraversal ? 403 : 400);
+    }
+    const skill = await configManager.writeSkill(
+      parsed.data.project,
+      parsed.data.name,
+      parsed.data.content
+    );
+    return c.json({ ok: true, skill });
+  });
+
+  app.delete("/api/config/skills", async (c) => {
+    let project = c.req.query("project");
+    let name = c.req.query("name");
+    if (!project || !name) {
+      const rawBody = await c.req.json().catch(() => null);
+      if (rawBody && typeof rawBody === "object") {
+        project = typeof (rawBody as { project?: unknown }).project === "string" ? (rawBody as { project: string }).project : undefined;
+        name = typeof (rawBody as { name?: unknown }).name === "string" ? (rawBody as { name: string }).name : undefined;
+      }
+    }
+    if (!project || !name) {
+      return c.json({ error: "Parameters 'project' and 'name' are required." }, 400);
+    }
+    if (name.includes("..") || name.includes("/") || name.includes("\\")) {
+      return c.json({ error: "Invalid skill name." }, 403);
+    }
+    const parsed = DeleteSkillRequestSchema.safeParse({ project, name });
+    if (!parsed.success) {
+      return c.json({ error: "Invalid skill delete parameters." }, 400);
+    }
+    const result = await configManager.deleteSkill(parsed.data.project, parsed.data.name);
+    return c.json({ ok: true, ...result });
+  });
+
+  // ---------- v1.1: Artifacts API ----------
+
+  app.get("/api/artifacts", async (c) => {
+    const projectName = c.req.query("project");
+    const parsedProject = ProjectNameSchema.safeParse(projectName);
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const { project, realPath } = await resolveProjectByRef({ project: parsedProject.data });
+    const artifacts = await listArtifactsForProject(realPath);
+    return c.json({ project: project.name, artifacts });
+  });
+
+  app.get("/api/artifacts/content", async (c) => {
+    const projectName = c.req.query("project");
+    const relPath = c.req.query("path");
+    const parsedProject = ProjectNameSchema.safeParse(projectName);
+    if (!parsedProject.success || !relPath) {
+      return c.json({ error: "Query parameters 'project' and 'path' are required." }, 400);
+    }
+    const { project, realPath } = await resolveProjectByRef({ project: parsedProject.data });
+    let resolved: { absPath: string; relPath: string };
+    try {
+      resolved = await resolveInProjectJail(realPath, relPath, {
+        allowEmpty: false,
+        mustExist: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return c.json({ error: "Artifact not found." }, 404);
+      }
+      throw err;
+    }
+
+    const kind = artifactKindFromExt(resolved.relPath);
+    if (!kind) {
+      return c.json({ error: "Only Markdown (.md, .markdown) and Mermaid (.mmd, .mermaid) artifacts are allowed." }, 403);
+    }
+
+    const info = await stat(resolved.absPath);
+    if (!info.isFile()) {
+      return c.json({ error: "Target path is not a regular file." }, 400);
+    }
+    if (info.size > MAX_ARTIFACT_BYTES) {
+      return c.json({ error: `Artifact exceeds ${MAX_ARTIFACT_BYTES} bytes limit.` }, 413);
+    }
+
+    const content = await readFile(resolved.absPath, "utf8");
+    return c.json({
+      project: project.name,
+      path: resolved.relPath,
+      name: resolved.relPath.split("/").pop() ?? resolved.relPath,
+      kind,
+      content,
+      size: info.size,
+      modifiedAt: info.mtime.toISOString(),
+    });
+  });
+
+  // ---------- v1.1: Live Preview Runtime Error Capture (strictly scoped CORS) ----------
+
+  app.get("/api/preview/capture.js", (c) => {
+    const rawProject = c.req.query("project");
+    let defaultProject: string | undefined;
+    if (rawProject) {
+      const parsed = ProjectNameSchema.safeParse(rawProject);
+      if (!parsed.success) {
+        return c.json({ error: "Invalid project name." }, 400);
+      }
+      defaultProject = parsed.data;
+    }
+    setPreviewCorsHeaders((k, v) => c.header(k, v));
+    c.header("Content-Type", "application/javascript; charset=utf-8");
+    c.header("Cache-Control", "no-store");
+    return c.body(renderPreviewCaptureScript(defaultProject), 200);
+  });
+
+  app.options("/api/preview/errors", (c) => {
+    setPreviewCorsHeaders((k, v) => c.header(k, v));
+    return c.body(null, 204);
+  });
+
+  app.post("/api/preview/errors", async (c) => {
+    setPreviewCorsHeaders((k, v) => c.header(k, v));
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_PREVIEW_ERROR_BODY_BYTES) {
+      return c.json({ error: "Payload too large." }, 413);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = JSON.parse(rawText);
+    } catch {
+      return c.json({ error: "Invalid JSON payload." }, 400);
+    }
+
+    const parsed = PreviewErrorInputSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join("; ") }, 400);
+    }
+
+    const entry = previewErrors.record(parsedProject.data, parsed.data);
+    return c.json({ ok: true, error: entry }, 201);
+  });
+
+  app.get("/api/preview/errors", (c) => {
+    setPreviewCorsHeaders((k, v) => c.header(k, v));
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const errors = previewErrors.list(parsedProject.data);
+    return c.json({ project: parsedProject.data, errors, count: errors.length });
+  });
+
+  app.delete("/api/preview/errors", (c) => {
+    setPreviewCorsHeaders((k, v) => c.header(k, v));
+    const parsedProject = ProjectNameSchema.safeParse(c.req.query("project"));
+    if (!parsedProject.success) {
+      return c.json({ error: "Valid query parameter 'project' is required." }, 400);
+    }
+    const cleared = previewErrors.clear(parsedProject.data);
+    return c.json({ ok: true, project: parsedProject.data, cleared });
   });
 
   // Never let unknown /api/* requests fall through to HTML placeholder or static files

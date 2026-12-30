@@ -277,6 +277,18 @@ export class ShadowCheckpointManager {
     return this.store.insertCheckpoint(record);
   }
 
+  async deleteProjectRepo(projectName: string): Promise<boolean> {
+    const repoPath = this.getShadowRepoPath(projectName);
+    try {
+      await lstat(repoPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+      throw err;
+    }
+    await rm(repoPath, { recursive: true, force: true });
+    return true;
+  }
+
   listCheckpoints(sessionId: string): CheckpointRecord[] {
     return this.store.listCheckpointsBySession(sessionId);
   }

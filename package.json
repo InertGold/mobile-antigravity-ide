@@ -20,7 +20,8 @@
     "test:phase1a": "bun run --cwd bridge test:phase1a",
     "test:phase1b": "bun run --cwd bridge test:phase1b",
     "test:phase1c": "bun run --cwd bridge test:phase1c",
-    "test:bridge": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c",
+    "test:v1-1": "bun run --cwd bridge test:v1-1",
+    "test:bridge": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c && bun run test:v1-1",
     "typecheck": "bun run --cwd bridge typecheck && bun run --cwd app typecheck"
   },
   "engines": {

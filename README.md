@@ -1,5 +1,7 @@
 # Antigravity Mobile IDE
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/InertGold/mobile-antigravity-ide?quickstart=1)
+
 **A lightweight, open-source, zero-PC mobile IDE for Google's Antigravity CLI (`agy`).**
 
 Build, edit, preview, debug, commit, and manage full-stack projects straight from your phone—with no laptop required and **\$0 maintainer infrastructure cost**. Each user runs **one persistent personal Devbox** inside their own free GitHub Codespace (or self-hosted Docker container), keeping all source code, secrets, and Google OAuth tokens strictly inside their own environment.
@@ -65,7 +67,7 @@ Everything is served from a **single origin and port (`:8787`)**, eliminating CO
 5. *(Optional)* **Add to Home Screen** from Chrome/Safari for full-screen PWA mode.
 6. Set a short Codespaces idle timeout (e.g., `15m`) to stretch GitHub's free monthly core-hours.
 
-> **Prebuilt GHCR Image (Optional Faster Boots):** Pushing changes under `docker/` to `main` (or triggering `workflow_dispatch`) runs [`.github/workflows/build-devbox.yml`](.github/workflows/build-devbox.yml) to publish `ghcr.io/<owner>/mobile-antigravity-ide-devbox:latest` with Buildx caching. See [`.devcontainer/README.md`](.devcontainer/README.md) for switching `.devcontainer/devcontainer.json` from `"build"` to `"image"` or adding `"cacheFrom"`.
+> **Prebuilt GHCR Image (Active by Default):** [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) pulls the public prebuilt `ghcr.io/inertgold/mobile-antigravity-ide-devbox:latest` image by default (built automatically by [`.github/workflows/build-devbox.yml`](.github/workflows/build-devbox.yml) on `docker/**` pushes to `main` or `workflow_dispatch`) for faster fresh Codespace creation. See [`.devcontainer/README.md`](.devcontainer/README.md) if you want to switch back to `"build"` or `"cacheFrom"` when modifying `docker/Dockerfile`.
 
 ---
 
@@ -95,7 +97,7 @@ bun install
 bun run typecheck       # Typechecks bridge/ and app/
 bun run build:app       # Builds app/dist
 bun run start:bridge    # Starts single-origin bridge on :8787
-bun run test:bridge     # Runs security + Phase 1A + Phase 1B + Phase 1C suites
+bun run test:bridge     # Runs security + Phase 1A + Phase 1B + Phase 1C + v1.1 suites
 ```
 
 Individual test scripts:
@@ -104,6 +106,7 @@ Individual test scripts:
 - `bun run test:phase1a` — Shadow-Git rewind, File Tree CRUD, jailed Git control (`17` checks)
 - `bun run test:phase1b` — `agy usage` stale-cache fallback, Process Manager & group reaping, `.env`/Rules/MCP APIs (`13` checks)
 - `bun run test:phase1c` — Auth-flow parser, split-chunk OAuth URL assembly, Gate 1 verification path, sanitization, cancel/TTL/shutdown reaping, live `/api/auth/status` (`13` checks)
+- `bun run test:v1-1` — Auto-prune missing projects, `.tar.gz` archive exclusions, jailed project delete, active-turn keepalive, Skills CRUD, Artifacts jail, preview runtime error capture & CORS (`10` checks)
 
 ---
 
@@ -123,15 +126,15 @@ Recorded across Gate 1–4 and Phase 1A–1C verification runs (`debian:bookworm
 
 | Metric | Measured Value | Notes |
 | :--- | ---: | :--- |
-| Initial web app bundle (gzipped) | **`218.12 kB`** | `209.55 kB` JS + `8.00 kB` CSS + `0.57 kB` HTML (`< 250 kB` budget) |
-| Lazy-loaded `AuthModal` / `ProcessSheet` / `ConfigSheet` | `3.70 / 4.05 / 6.17 kB` gz | Loaded on demand via `React.lazy` |
+| Initial web app bundle (gzipped) | **`223.20 kB`** | `214.34 kB` JS + `8.29 kB` CSS + `0.57 kB` HTML (`< 250 kB` budget) |
+| Lazy-loaded `AuthModal` / `ProcessSheet` / `ArtifactViewer` / `ConfigSheet` | `3.60 / 4.05 / 4.19 / 6.77 kB` gz | Loaded on demand via `React.lazy` |
 | Idle container RAM (`sleep infinity`) | `1.45–2.68 MiB` | Baseline Linux Devbox |
-| Bridge idle RSS (`/api/health`) | `44.19–51.02 MiB` | `44.19 MiB` in Codespaces; `51.02 MiB` local Docker |
+| Bridge idle RSS (`/api/health`) | `44.19–57.17 MiB` | `44.19 MiB` in Codespaces; `57.17 MiB` local Docker |
 | Active `agy acp --stdio` child RSS | `201–290 MiB` | Comfortable inside 8 GB Codespaces |
 | Docker image pull size (compressed) | `291 MB` | `1.08 GB` unpacked (`agy`: `361 MB`, `bun`: `152 MB`) |
 | Cold Codespace create (`basicLinux32gb`, pre-GHCR) | `150.89s` | 2 cores / 8 GB RAM / 32 GB disk (`1.2 GB` / `4%` disk used) |
 | Codespace wake → bridge healthy (`postStartCommand`) | `~20s` | Auto-restarts with persisted projects, SQLite DB & auth |
-| Automated bridge test suites | **`57 / 57` PASS** | Security (`14`), Phase 1A (`17`), Phase 1B (`13`), Phase 1C (`13`) |
+| Automated bridge test suites | **`67 / 67` PASS** | Security (`14`), Phase 1A (`17`), Phase 1B (`13`), Phase 1C (`13`), v1.1 (`10`) |
 
 ---
 

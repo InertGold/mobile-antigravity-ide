@@ -692,6 +692,22 @@ export class AcpSessionManager {
     }
   }
 
+  async shutdownProject(projectId: string): Promise<void> {
+    const targets = Array.from(this.managed.values()).filter((m) => m.projectId === projectId);
+    for (const managed of targets) {
+      managed.closing = true;
+      this.cancelAllPendingPermissions(managed, "shutdown");
+      managed.resolveShutdown();
+      this.managed.delete(managed.sessionId);
+      try {
+        managed.proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    await Promise.allSettled(targets.map((m) => m.proc.exited));
+  }
+
   async shutdown(): Promise<void> {
     const activeSessions = Array.from(this.managed.values());
     for (const managed of activeSessions) {

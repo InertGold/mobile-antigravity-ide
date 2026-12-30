@@ -385,6 +385,77 @@ export interface RuleFileRecord {
   modifiedAt: string;
 }
 
+// ---------- v1.1: Skills, Artifacts & Preview Runtime Error Capture ----------
+
+export const SkillNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Skill name is required.")
+  .max(64)
+  .regex(
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
+    "Skill name may only contain letters, numbers, '.', '_', and '-'."
+  )
+  .refine((n) => n !== "." && n !== "..", "Invalid skill name.");
+
+export const PutSkillRequestSchema = z.object({
+  project: ProjectNameSchema,
+  name: SkillNameSchema,
+  content: z.string().max(262_144),
+});
+
+export const DeleteSkillRequestSchema = z.object({
+  project: ProjectNameSchema,
+  name: SkillNameSchema,
+});
+
+export interface SkillFileRecord {
+  name: string;
+  path: string;
+  description?: string;
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export interface ArtifactRecord {
+  path: string;
+  name: string;
+  source: "artifact" | "docs" | "root";
+  kind: "markdown" | "mermaid";
+  size: number;
+  modifiedAt: string;
+}
+
+export interface ArtifactContentResponse {
+  project: string;
+  path: string;
+  name: string;
+  kind: "markdown" | "mermaid";
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export const PreviewErrorInputSchema = z.object({
+  kind: z.enum(["error", "unhandledrejection", "fetch"]).default("error"),
+  message: z.string().min(1).max(2000),
+  stack: z.string().max(8000).optional(),
+  url: z.string().max(1000).optional(),
+  status: z.number().int().min(0).max(999).optional(),
+  timestamp: z.union([z.number(), z.string()]).optional(),
+});
+
+export interface PreviewErrorRecord {
+  id: number;
+  kind: "error" | "unhandledrejection" | "fetch";
+  message: string;
+  stack?: string;
+  url?: string;
+  status?: number;
+  timestamp: string;
+}
+
 export const McpServerNameSchema = z
   .string()
   .trim()

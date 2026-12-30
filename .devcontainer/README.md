@@ -1,28 +1,26 @@
-# Prebuilt Devbox Image Toggle
+# Prebuilt Devbox Image
 
-By default, [devcontainer.json](./devcontainer.json) builds `../docker/Dockerfile` directly so fresh GitHub Codespaces always work out of the box—even when the repository is forked or the GHCR package is still private or unbuilt.
+[devcontainer.json](./devcontainer.json) pulls the public prebuilt image **`ghcr.io/inertgold/mobile-antigravity-ide-devbox:latest`** directly by default so fresh GitHub Codespaces boot quickly without rebuilding `../docker/Dockerfile` on every creation.
 
-Once [.github/workflows/build-devbox.yml](../.github/workflows/build-devbox.yml) has published `ghcr.io/<owner>/mobile-antigravity-ide-devbox:latest` (and you have set its GHCR package visibility to **Public** or granted Codespaces package read access), you can cut cold creation time by switching `devcontainer.json` from `"build"` to `"image"`:
+That image is built and published automatically by [.github/workflows/build-devbox.yml](../.github/workflows/build-devbox.yml) whenever changes under `docker/**` are pushed to `main` (or when triggered manually via `workflow_dispatch`).
+
+## Switching Back to Local Dockerfile Build (Forks / Dockerfile Edits)
+
+If you fork this repository before publishing your own GHCR package, or want to test edits to `../docker/Dockerfile` locally in Codespaces, replace `"image"` in `devcontainer.json` with `"build"`:
 
 ```json
 {
   "name": "Antigravity Mobile IDE",
-  "image": "ghcr.io/<owner>/mobile-antigravity-ide-devbox:latest",
+  "build": {
+    "dockerfile": "../docker/Dockerfile",
+    "context": "..",
+    "cacheFrom": [
+      "ghcr.io/inertgold/mobile-antigravity-ide-devbox:latest"
+    ]
+  },
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": {}
   },
   "remoteUser": "vscode"
-}
-```
-
-Alternatively, keep `"build"` to always pick up local Dockerfile edits while pulling cached layers from GHCR:
-
-```json
-"build": {
-  "dockerfile": "../docker/Dockerfile",
-  "context": "..",
-  "cacheFrom": [
-    "ghcr.io/<owner>/mobile-antigravity-ide-devbox:latest"
-  ]
 }
 ```

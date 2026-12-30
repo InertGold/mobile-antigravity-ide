@@ -185,7 +185,7 @@ export type WsServerFrame =
   | WsPongFrame;
 
 export interface CodeContextChip {
-  kind?: "code" | "process_error";
+  kind?: "code" | "process_error" | "browser_error";
   title?: string;
   filePath: string;
   startLine: number;
@@ -323,7 +323,7 @@ export interface ProcessScriptsResponse {
 
 // ---------- Phase 1B: Visual Config (.env / Rules / MCP) ----------
 
-export type ConfigTabId = "env" | "rules" | "mcp";
+export type ConfigTabId = "env" | "rules" | "skills" | "mcp";
 export type AllowedEnvFile = ".env" | ".env.local" | ".env.example";
 
 export interface EnvEntry {
@@ -346,6 +346,44 @@ export interface RuleFileRecord {
   content: string;
   size: number;
   modifiedAt: string;
+}
+
+export interface SkillFileRecord {
+  name: string;
+  path: string;
+  description?: string;
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export interface ArtifactRecord {
+  path: string;
+  name: string;
+  source: "artifact" | "docs" | "root";
+  kind: "markdown" | "mermaid";
+  size: number;
+  modifiedAt: string;
+}
+
+export interface ArtifactContentResponse {
+  project: string;
+  path: string;
+  name: string;
+  kind: "markdown" | "mermaid";
+  content: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export interface PreviewErrorRecord {
+  id: number;
+  kind: "error" | "unhandledrejection" | "fetch";
+  message: string;
+  stack?: string;
+  url?: string;
+  status?: number;
+  timestamp: string;
 }
 
 export interface McpServerEntry {

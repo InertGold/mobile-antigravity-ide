@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   PathJailError,
@@ -9,16 +9,19 @@ import {
 import {
   ALLOWED_ENV_FILES,
   McpConfigSchema,
+  SkillNameSchema,
   type AllowedEnvFile,
   type EnvConfigResponse,
   type EnvEntry,
   type McpConfig,
   type RuleFileRecord,
+  type SkillFileRecord,
 } from "../types.ts";
 
 const ALLOWED_ENV_SET = new Set<string>(ALLOWED_ENV_FILES);
 const MAX_ENV_BYTES = 256 * 1024;
 const MAX_RULE_BYTES = 256 * 1024;
+const MAX_SKILL_BYTES = 256 * 1024;
 const RULE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.md$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -290,6 +293,36 @@ function validateRulePath(rawPath: string): string {
   );
 }
 
+function validateSkillName(rawName: string): string {
+  const cleaned = rawName.trim();
+  if (
+    cleaned.includes("/") ||
+    cleaned.includes("\\") ||
+    cleaned.includes("\0") ||
+    cleaned.includes("..")
+  ) {
+    throw new PathJailError("Invalid skill name.", 403);
+  }
+  const parsed = SkillNameSchema.safeParse(cleaned);
+  if (!parsed.success) {
+    throw new ConfigManagerError(
+      "INVALID_SKILL_NAME",
+      "Skill name may only contain letters, numbers, '.', '_', and '-' (flat directory name).",
+      400
+    );
+  }
+  return parsed.data;
+}
+
+function extractSkillDescription(content: string): string | undefined {
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  if (!fmMatch?.[1]) return undefined;
+  const descMatch = /^description:\s*(.+)$/m.exec(fmMatch[1]);
+  if (!descMatch?.[1]) return undefined;
+  const cleaned = descMatch[1].trim().replace(/^["']|["']$/g, "");
+  return cleaned ? cleaned.slice(0, 200) : undefined;
+}
+
 export class ConfigManager {
   private readonly projectsRoot: string;
   private readonly mcpConfigPath: string;
@@ -508,6 +541,123 @@ export class ConfigManager {
 
     await unlink(resolved.absPath);
     return { path: relPath, deleted: true };
+  }
+
+  // ---------- Project Skills (.agent/skills/<name>/SKILL.md) ----------
+
+  async listSkills(projectName: string): Promise<SkillFileRecord[]> {
+    const projectRealRoot = await this.resolveProject(projectName);
+    const skills: SkillFileRecord[] = [];
+
+    let skillsDirResolved: { absPath: string; relPath: string; isSymlink: boolean };
+    try {
+      skillsDirResolved = await resolveNoFollowInProjectJail(projectRealRoot, ".agent/skills", {
+        allowEmpty: false,
+        mustExist: true,
+      });
+    } catch {
+      return skills;
+    }
+
+    if (skillsDirResolved.isSymlink) return skills;
+    const skillsDirStat = await stat(skillsDirResolved.absPath).catch(() => null);
+    if (!skillsDirStat?.isDirectory()) return skills;
+
+    const entries = await readdir(skillsDirResolved.absPath, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const parsedName = SkillNameSchema.safeParse(entry.name);
+      if (!parsedName.success) continue;
+
+      const relPath = `.agent/skills/${parsedName.data}/SKILL.md`;
+      const resolved = await resolveNoFollowInProjectJail(projectRealRoot, relPath, {
+        allowEmpty: false,
+        mustExist: false,
+      });
+      if (resolved.isSymlink || !existsSync(resolved.absPath)) continue;
+      const info = await stat(resolved.absPath).catch(() => null);
+      if (!info?.isFile() || info.size > MAX_SKILL_BYTES) continue;
+
+      const content = await readFile(resolved.absPath, "utf8");
+      const description = extractSkillDescription(content);
+      skills.push({
+        name: parsedName.data,
+        path: relPath,
+        ...(description ? { description } : {}),
+        content,
+        size: info.size,
+        modifiedAt: info.mtime.toISOString(),
+      });
+    }
+
+    return skills;
+  }
+
+  async writeSkill(projectName: string, rawName: string, content: string): Promise<SkillFileRecord> {
+    const name = validateSkillName(rawName);
+    if (Buffer.byteLength(content, "utf8") > MAX_SKILL_BYTES) {
+      throw new ConfigManagerError("SKILL_TOO_LARGE", "Skill file exceeds 256 KB limit.", 413);
+    }
+
+    const projectRealRoot = await this.resolveProject(projectName);
+    const dirRel = `.agent/skills/${name}`;
+    const skillDirResolved = await resolveNoFollowInProjectJail(projectRealRoot, dirRel, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+    if (skillDirResolved.isSymlink) {
+      throw new PathJailError("Symlinked skill directories are forbidden.", 403);
+    }
+
+    const relPath = `${dirRel}/SKILL.md`;
+    const resolved = await resolveNoFollowInProjectJail(projectRealRoot, relPath, {
+      allowEmpty: false,
+      mustExist: false,
+    });
+    if (resolved.isSymlink) {
+      throw new PathJailError("Symlinked skill files are forbidden.", 403);
+    }
+
+    await atomicWriteFile(resolved.absPath, content, 0o644);
+    const info = await stat(resolved.absPath);
+    const description = extractSkillDescription(content);
+    return {
+      name,
+      path: relPath,
+      ...(description ? { description } : {}),
+      content,
+      size: info.size,
+      modifiedAt: info.mtime.toISOString(),
+    };
+  }
+
+  async deleteSkill(projectName: string, rawName: string): Promise<{ name: string; deleted: true }> {
+    const name = validateSkillName(rawName);
+    const projectRealRoot = await this.resolveProject(projectName);
+    const dirRel = `.agent/skills/${name}`;
+    const relPath = `${dirRel}/SKILL.md`;
+
+    let resolved: { absPath: string; relPath: string; isSymlink: boolean };
+    try {
+      resolved = await resolveNoFollowInProjectJail(projectRealRoot, relPath, {
+        allowEmpty: false,
+        mustExist: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new ConfigManagerError("SKILL_NOT_FOUND", `Skill '${name}' not found.`, 404);
+      }
+      throw err;
+    }
+    if (resolved.isSymlink) {
+      throw new PathJailError("Symlinked skill files are forbidden.", 403);
+    }
+
+    await unlink(resolved.absPath);
+    await rmdir(dirname(resolved.absPath)).catch(() => undefined);
+    return { name, deleted: true };
   }
 
   // ---------- MCP Config (verified agy 1.6.4 path: ~/.gemini/config/mcp_config.json) ----------

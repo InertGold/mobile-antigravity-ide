@@ -1,17 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { unifiedMergeView } from "@codemirror/merge";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getChunks, unifiedMergeView } from "@codemirror/merge";
 import { EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, lineNumbers } from "@codemirror/view";
 import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
+  Copy,
   ExternalLink,
   GitCompareArrows,
   Globe,
   Info,
   RefreshCw,
+  RotateCcw,
+  Send,
   Terminal,
+  Trash2,
 } from "lucide-react";
+import {
+  clearPreviewErrors,
+  fetchFile,
+  fetchGitDiff,
+  fetchPreviewErrors,
+  saveFile,
+} from "../lib/api.ts";
 import {
   computeLineStats,
   deriveSessionView,
@@ -19,9 +34,14 @@ import {
 } from "../lib/events.ts";
 import { loadLanguageExtension } from "../lib/lang.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
-import type { FileDiffItem } from "../types.ts";
+import type { FileDiffItem, PreviewErrorRecord } from "../types.ts";
 
 const PRESET_PORTS = ["5173", "3000", "8000"];
+
+interface UnifiedDiffEntry extends FileDiffItem {
+  source: "acp" | "git";
+  relPath: string;
+}
 
 function isCodespacesHost(hostname: string): boolean {
   return /^.+-\d+\.app\.github\.dev$/.test(hostname);
@@ -33,7 +53,6 @@ function isLocalHost(hostname: string): boolean {
 
 function buildPreviewUrlForPort(port: string): string {
   const { hostname } = window.location;
-  // GitHub Codespaces forwarded port subdomain: <name>-8787.app.github.dev -> https://<name>-<P>.app.github.dev
   if (isCodespacesHost(hostname)) {
     const replaced = hostname.replace(/-\d+\.app\.github\.dev$/, `-${port}.app.github.dev`);
     return `https://${replaced}`;
@@ -44,16 +63,109 @@ function buildPreviewUrlForPort(port: string): string {
   return `http://${hostname}:${port}`;
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function DiffsPreviewTab() {
   const diffSubTab = useIdeStore((s) => s.diffSubTab);
   const setDiffSubTab = useIdeStore((s) => s.setDiffSubTab);
   const events = useIdeStore((s) => s.events);
   const projects = useIdeStore((s) => s.projects);
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
+  const gitStatus = useIdeStore((s) => s.gitStatus);
+  const resolvedDiffKeys = useIdeStore((s) => s.resolvedDiffKeys);
   const openFile = useIdeStore((s) => s.openFile);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
   const view = useMemo(() => deriveSessionView(events), [events]);
+
+  const [gitDiffs, setGitDiffs] = useState<UnifiedDiffEntry[]>([]);
+  const [gitDiffsLoading, setGitDiffsLoading] = useState(false);
+
+  const acpEntries: UnifiedDiffEntry[] = useMemo(() => {
+    return view.diffs
+      .filter((d) => !resolvedDiffKeys[d.id])
+      .map((d) => ({
+        ...d,
+        source: "acp" as const,
+        relPath: normalizeToRelativePath(d.path, activeProject?.path ?? null),
+      }));
+  }, [view.diffs, resolvedDiffKeys, activeProject?.path]);
+
+  const acpPathSet = useMemo(
+    () => new Set(acpEntries.map((e) => e.relPath)),
+    [acpEntries]
+  );
+
+  const loadGitUnstagedDiffs = useCallback(async () => {
+    if (!activeProject || !gitStatus?.initialized || gitStatus.unstaged.length === 0) {
+      setGitDiffs([]);
+      return;
+    }
+    setGitDiffsLoading(true);
+    try {
+      const targets = gitStatus.unstaged.slice(0, 12);
+      const fetched = await Promise.all(
+        targets.map(async (f): Promise<UnifiedDiffEntry | null> => {
+          try {
+            const res = await fetchGitDiff(activeProject.name, f.path, false);
+            if (res.truncated || res.oldText === res.newText) return null;
+            return {
+              id: `git:${activeProject.id}:${f.path}`,
+              toolCallId: "git",
+              path: f.path,
+              relPath: f.path,
+              oldText: res.oldText,
+              newText: res.newText,
+              timestamp: Date.now(),
+              eventId: 0,
+              source: "git",
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      setGitDiffs(fetched.filter((x): x is UnifiedDiffEntry => x !== null));
+    } finally {
+      setGitDiffsLoading(false);
+    }
+  }, [activeProject, gitStatus]);
+
+  useEffect(() => {
+    if (diffSubTab === "diffs") {
+      void loadGitUnstagedDiffs();
+    }
+  }, [diffSubTab, loadGitUnstagedDiffs]);
+
+  const combinedDiffs = useMemo(() => {
+    const filteredGit = gitDiffs.filter(
+      (g) => !resolvedDiffKeys[g.id] && !acpPathSet.has(g.relPath)
+    );
+    return [...acpEntries, ...filteredGit];
+  }, [acpEntries, gitDiffs, resolvedDiffKeys, acpPathSet]);
 
   return (
     <div className="flex flex-col h-full w-full min-h-0 overflow-hidden bg-canvas">
@@ -72,9 +184,12 @@ export function DiffsPreviewTab() {
           >
             <GitCompareArrows className="w-3.5 h-3.5" />
             Diffs
-            {view.diffs.length > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-accent/20 text-accent text-[10px] font-semibold tabular-nums leading-none">
-                {view.diffs.length}
+            {combinedDiffs.length > 0 && (
+              <span
+                data-testid="diffs-subtab-badge"
+                className="px-1.5 py-0.5 rounded-full bg-accent/20 text-accent text-[10px] font-semibold tabular-nums leading-none"
+              >
+                {combinedDiffs.length}
               </span>
             )}
           </button>
@@ -97,8 +212,10 @@ export function DiffsPreviewTab() {
 
       {diffSubTab === "diffs" ? (
         <DiffsList
-          diffs={view.diffs}
-          projectPath={activeProject?.path ?? null}
+          diffs={combinedDiffs}
+          loading={gitDiffsLoading}
+          projectId={activeProject?.id ?? null}
+          onRefresh={() => void loadGitUnstagedDiffs()}
           onOpenInCode={(relPath) => void openFile(relPath, true)}
         />
       ) : (
@@ -110,67 +227,226 @@ export function DiffsPreviewTab() {
 
 function DiffsList({
   diffs,
-  projectPath,
+  loading,
+  projectId,
+  onRefresh,
   onOpenInCode,
 }: {
-  diffs: FileDiffItem[];
-  projectPath: string | null;
+  diffs: UnifiedDiffEntry[];
+  loading: boolean;
+  projectId: string | null;
+  onRefresh: () => void;
   onOpenInCode: (relPath: string) => void;
 }) {
+  const showToast = useIdeStore((s) => s.showToast);
+  const refreshGitStatus = useIdeStore((s) => s.refreshGitStatus);
+  const refreshFiles = useIdeStore((s) => s.refreshFiles);
+  const markDiffResolved = useIdeStore((s) => s.markDiffResolved);
+  const applyExternalFileSave = useIdeStore((s) => s.applyExternalFileSave);
+
+  const persistDiffChange = useCallback(
+    async (
+      diff: UnifiedDiffEntry,
+      prevDoc: string,
+      nextDoc: string,
+      label: string
+    ): Promise<boolean> => {
+      if (!projectId) return false;
+      try {
+        let contentToWrite = nextDoc;
+        if (diff.source === "acp") {
+          try {
+            const disk = await fetchFile(projectId, diff.relPath);
+            if (disk.content !== prevDoc) {
+              const firstIdx = disk.content.indexOf(prevDoc);
+              if (firstIdx !== -1 && disk.content.indexOf(prevDoc, firstIdx + 1) === -1) {
+                contentToWrite =
+                  disk.content.slice(0, firstIdx) +
+                  nextDoc +
+                  disk.content.slice(firstIdx + prevDoc.length);
+              } else {
+                showToast("err", `File ${diff.relPath} changed on disk; open in Code to edit.`);
+                return false;
+              }
+            }
+          } catch {
+            // If file doesn't exist yet on disk, write nextDoc directly
+          }
+        }
+
+        const saved = await saveFile(projectId, diff.relPath, contentToWrite);
+        applyExternalFileSave(diff.relPath, contentToWrite, saved.size, saved.modifiedAt);
+        void refreshGitStatus();
+        void refreshFiles(projectId);
+        showToast("ok", `${label} (${diff.relPath})`);
+        return true;
+      } catch (err) {
+        showToast("err", err instanceof Error ? err.message : `Failed to save ${diff.relPath}`);
+        return false;
+      }
+    },
+    [projectId, applyExternalFileSave, refreshGitStatus, refreshFiles, showToast]
+  );
+
   if (diffs.length === 0) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-10">
         <div className="w-11 h-11 rounded-2xl bg-elevated border border-line flex items-center justify-center mb-3">
           <GitCompareArrows className="w-5 h-5 text-ink-dim" />
         </div>
-        <h3 className="text-[14px] font-semibold text-ink mb-1">No diffs yet</h3>
-        <p className="text-[12.5px] text-ink-muted max-w-[260px]">
-          File edits made by Antigravity during this session will appear here as inline unified diffs.
+        <h3 className="text-[14px] font-semibold text-ink mb-1">
+          {loading ? "Loading diffs…" : "No diffs yet"}
+        </h3>
+        <p className="text-[12.5px] text-ink-muted max-w-[260px] mb-3">
+          Agent edits and uncommitted working-tree changes appear here with per-hunk Accept / Reject controls.
         </p>
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="h-8 px-3 rounded-lg bg-elevated border border-line text-[11.5px] font-medium text-ink-muted hover:text-ink flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
       </div>
     );
   }
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
-      {diffs.map((diff) => {
-        const relPath = normalizeToRelativePath(diff.path, projectPath);
-        const stats = computeLineStats(diff.oldText, diff.newText);
-        return (
-          <div
-            key={diff.id}
-            data-testid="diff-card"
-            className="rounded-xl bg-surface border border-line overflow-hidden"
-          >
-            <div className="px-3 py-2 bg-elevated border-b border-line flex items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12px] font-mono text-ink truncate">{relPath}</div>
-                <div className="flex items-center gap-2 text-[10.5px] font-mono mt-0.5">
-                  <span className="text-ok">+{stats.added}</span>
-                  <span className="text-err">-{stats.removed}</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onOpenInCode(relPath)}
-                data-testid="diff-open-in-code"
-                className="h-7 px-2.5 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-accent flex items-center gap-1 shrink-0"
-              >
-                <Code2 className="w-3.5 h-3.5" />
-                Code
-              </button>
-            </div>
-
-            <UnifiedDiffEditor diff={diff} />
-          </div>
-        );
-      })}
+      {diffs.map((diff) => (
+        <DiffCard
+          key={diff.id}
+          diff={diff}
+          onOpenInCode={() => onOpenInCode(diff.relPath)}
+          onSaveDoc={async (prevDoc, nextDoc, remainingChunks) => {
+            const ok = await persistDiffChange(diff, prevDoc, nextDoc, "Reverted hunk");
+            if (ok && remainingChunks === 0) {
+              markDiffResolved(diff.id);
+              onRefresh();
+            }
+            return ok;
+          }}
+          onAllChunksAccepted={() => {
+            markDiffResolved(diff.id);
+            void refreshGitStatus();
+            showToast("ok", `Accepted all hunks in ${diff.relPath}`);
+          }}
+          onRevertFile={async (currentDoc) => {
+            const ok = await persistDiffChange(diff, currentDoc, diff.oldText, "Reverted file");
+            if (ok) {
+              markDiffResolved(diff.id);
+              onRefresh();
+            }
+          }}
+        />
+      ))}
     </div>
   );
 }
 
-function UnifiedDiffEditor({ diff }: { diff: FileDiffItem }) {
+function DiffCard({
+  diff,
+  onOpenInCode,
+  onSaveDoc,
+  onAllChunksAccepted,
+  onRevertFile,
+}: {
+  diff: UnifiedDiffEntry;
+  onOpenInCode: () => void;
+  onSaveDoc: (prevDoc: string, nextDoc: string, remainingChunks: number) => Promise<boolean>;
+  onAllChunksAccepted: () => void;
+  onRevertFile: (currentDoc: string) => Promise<void>;
+}) {
+  const stats = computeLineStats(diff.oldText, diff.newText);
+  const currentDocRef = useRef<string>(diff.newText);
+  const [busy, setBusy] = useState(false);
+
+  return (
+    <div
+      data-testid="diff-card"
+      data-diff-path={diff.relPath}
+      className="rounded-xl bg-surface border border-line overflow-hidden"
+    >
+      <div className="px-3 py-2 bg-elevated border-b border-line space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[12px] font-mono text-ink truncate">{diff.relPath}</span>
+              <span className="px-1.5 py-0.5 rounded bg-canvas border border-line text-[9px] font-mono text-ink-dim uppercase shrink-0">
+                {diff.source}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[10.5px] font-mono mt-0.5">
+              <span className="text-ok">+{stats.added}</span>
+              <span className="text-err">-{stats.removed}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenInCode}
+            data-testid="diff-open-in-code"
+            className="h-7 px-2 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-accent flex items-center gap-1 shrink-0"
+          >
+            <Code2 className="w-3.5 h-3.5" />
+            Code
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={busy}
+            data-testid="diff-revert-file-btn"
+            onClick={() => {
+              setBusy(true);
+              void onRevertFile(currentDocRef.current).finally(() => setBusy(false));
+            }}
+            className="flex-1 h-7 px-2 rounded-lg bg-err/10 border border-err/35 hover:bg-err/20 text-[11px] font-semibold text-err flex items-center justify-center gap-1 disabled:opacity-40"
+          >
+            <RotateCcw className="w-3 h-3 shrink-0" />
+            Revert File
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            data-testid="diff-accept-all-btn"
+            onClick={onAllChunksAccepted}
+            className="flex-1 h-7 px-2 rounded-lg bg-ok/10 border border-ok/35 hover:bg-ok/20 text-[11px] font-semibold text-ok flex items-center justify-center gap-1 disabled:opacity-40"
+          >
+            <Check className="w-3 h-3 shrink-0" />
+            Accept All
+          </button>
+        </div>
+      </div>
+
+      <UnifiedDiffEditor
+        diff={diff}
+        currentDocRef={currentDocRef}
+        onSaveDoc={onSaveDoc}
+        onAllChunksAccepted={onAllChunksAccepted}
+      />
+    </div>
+  );
+}
+
+function UnifiedDiffEditor({
+  diff,
+  currentDocRef,
+  onSaveDoc,
+  onAllChunksAccepted,
+}: {
+  diff: UnifiedDiffEntry;
+  currentDocRef: { current: string };
+  onSaveDoc: (prevDoc: string, nextDoc: string, remainingChunks: number) => Promise<boolean>;
+  onAllChunksAccepted: () => void;
+}) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const onSaveDocRef = useRef(onSaveDoc);
+  const onAllAcceptedRef = useRef(onAllChunksAccepted);
+
+  onSaveDocRef.current = onSaveDoc;
+  onAllAcceptedRef.current = onAllChunksAccepted;
 
   useEffect(() => {
     const parent = hostRef.current;
@@ -178,6 +454,7 @@ function UnifiedDiffEditor({ diff }: { diff: FileDiffItem }) {
 
     let cancelled = false;
     let view: EditorView | null = null;
+    currentDocRef.current = diff.newText;
 
     void loadLanguageExtension(diff.path).then((langExts) => {
       if (cancelled || !hostRef.current) return;
@@ -186,16 +463,46 @@ function UnifiedDiffEditor({ diff }: { diff: FileDiffItem }) {
         extensions: [
           lineNumbers(),
           oneDark,
+          // Keep soft keyboard suppressed while still allowing mergeControls rejectChunk/acceptChunk dispatches
           EditorView.editable.of(false),
-          EditorState.readOnly.of(true),
           EditorView.lineWrapping,
           ...langExts,
           unifiedMergeView({
             original: diff.oldText,
             highlightChanges: true,
             gutter: true,
-            mergeControls: false,
+            mergeControls: (type, action) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className =
+                type === "accept" ? "cm-diff-btn-accept" : "cm-diff-btn-reject";
+              btn.textContent = type === "accept" ? "Accept" : "Reject";
+              btn.setAttribute(
+                "data-testid",
+                type === "accept" ? "diff-hunk-accept" : "diff-hunk-reject"
+              );
+              btn.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                action(ev);
+              });
+              return btn;
+            },
             collapseUnchanged: { margin: 2, minSize: 4 },
+          }),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged) {
+              const prevDoc = update.startState.doc.toString();
+              const nextDoc = update.state.doc.toString();
+              currentDocRef.current = nextDoc;
+              const remaining = getChunks(update.state)?.chunks.length ?? 0;
+              void onSaveDocRef.current(prevDoc, nextDoc, remaining);
+            } else if (update.transactions.some((tr) => tr.isUserEvent("accept"))) {
+              const remaining = getChunks(update.state)?.chunks.length ?? 0;
+              if (remaining === 0) {
+                onAllAcceptedRef.current();
+              }
+            }
           }),
         ],
       });
@@ -206,7 +513,7 @@ function UnifiedDiffEditor({ diff }: { diff: FileDiffItem }) {
       cancelled = true;
       view?.destroy();
     };
-  }, [diff.id, diff.path, diff.oldText, diff.newText]);
+  }, [diff.id, diff.path, diff.oldText, diff.newText, currentDocRef]);
 
   return <div ref={hostRef} className="cm-diff-host" data-testid="unified-merge-view" />;
 }
@@ -218,13 +525,17 @@ function PreviewPane() {
   const previewPort = useIdeStore((s) => s.previewPort);
   const setPreviewPort = useIdeStore((s) => s.setPreviewPort);
   const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
+  const attachContextAndOpenChat = useIdeStore((s) => s.attachContextAndOpenChat);
+  const showToast = useIdeStore((s) => s.showToast);
   const overlayOpen = useIdeStore(
     (s) =>
       s.gitSheetOpen ||
       s.processSheetOpen ||
       s.configSheetOpen ||
       s.projectModalOpen ||
-      s.authModalOpen
+      s.authModalOpen ||
+      s.artifactsOpen ||
+      s.deleteProjectTarget !== null
   );
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
@@ -232,6 +543,85 @@ function PreviewPane() {
   const [urlInput, setUrlInput] = useState<string>("");
   const [activeUrl, setActiveUrl] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
+
+  // Runtime browser error capture state
+  const [browserErrors, setBrowserErrors] = useState<PreviewErrorRecord[]>([]);
+  const [errorsExpanded, setErrorsExpanded] = useState<boolean>(false);
+  const [userCollapsedErrors, setUserCollapsedErrors] = useState<boolean>(false);
+
+  const loadBrowserErrors = useCallback(async () => {
+    if (!activeProject) {
+      setBrowserErrors([]);
+      return;
+    }
+    try {
+      const res = await fetchPreviewErrors(activeProject.name);
+      setBrowserErrors(res.errors);
+      if (res.errors.length > 0 && !userCollapsedErrors) {
+        setErrorsExpanded(true);
+      }
+      if (res.errors.length === 0) {
+        setUserCollapsedErrors(false);
+      }
+    } catch {
+      // Ignore transient polling failures
+    }
+  }, [activeProject, userCollapsedErrors]);
+
+  useEffect(() => {
+    void loadBrowserErrors();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadBrowserErrors();
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [loadBrowserErrors]);
+
+  const handleClearErrors = async () => {
+    if (!activeProject) return;
+    try {
+      await clearPreviewErrors(activeProject.name);
+      setBrowserErrors([]);
+      setErrorsExpanded(false);
+      setUserCollapsedErrors(false);
+      showToast("ok", "Cleared captured browser errors");
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "Failed to clear errors");
+    }
+  };
+
+  const handleSendErrorsToChat = () => {
+    if (browserErrors.length === 0) return;
+    const formatted = browserErrors
+      .slice(0, 10)
+      .map((err, i) => {
+        const meta = [err.kind, err.status ? `HTTP ${err.status}` : null, err.url || null]
+          .filter(Boolean)
+          .join(" · ");
+        return `#${i + 1} [${meta}] ${err.message}${err.stack ? `\n${err.stack}` : ""}`;
+      })
+      .join("\n\n");
+
+    attachContextAndOpenChat({
+      kind: "browser_error",
+      title: `Browser Errors (${browserErrors.length})`,
+      filePath: activeProject?.name ?? "preview",
+      startLine: 1,
+      endLine: browserErrors.length,
+      snippet: formatted,
+    });
+  };
+
+  const handleCopyErrorScriptTag = async () => {
+    if (!activeProject) return;
+    const tag = `<script src="${window.location.origin}/api/preview/capture.js?project=${encodeURIComponent(activeProject.name)}"></script>`;
+    const ok = await copyTextSafe(tag);
+    showToast(
+      ok ? "ok" : "err",
+      ok ? "Copied error capture <script> tag" : "Clipboard copy failed"
+    );
+  };
 
   const runningDetectedPorts = useMemo(() => {
     const portMap = new Map<number, { port: number; processId: string; label: string; isActiveProject: boolean }>();
@@ -380,7 +770,7 @@ function PreviewPane() {
           ))}
         </div>
 
-        {/* Quick Actions: Open in New Tab & Process Logs / Send Errors */}
+        {/* Quick Actions */}
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -409,6 +799,119 @@ function PreviewPane() {
             </span>
           )}
         </div>
+
+        {/* Browser Runtime Errors Bar */}
+        {activeProject && (
+          <div
+            data-testid="preview-errors-panel"
+            className={`rounded-xl border overflow-hidden ${
+              browserErrors.length > 0
+                ? "bg-err/10 border-err/35"
+                : "bg-canvas border-line"
+            }`}
+          >
+            <div className="px-2.5 py-1.5 flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                data-testid="preview-errors-toggle"
+                onClick={() => {
+                  setErrorsExpanded((v) => {
+                    const next = !v;
+                    setUserCollapsedErrors(!next);
+                    return next;
+                  });
+                }}
+                className={`flex items-center gap-1.5 text-[11px] font-semibold min-w-0 ${
+                  browserErrors.length > 0 ? "text-err" : "text-ink-muted"
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Browser Errors ({browserErrors.length})
+                </span>
+                {errorsExpanded ? (
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyErrorScriptTag()}
+                data-testid="copy-error-script-btn"
+                className="h-6 px-2 rounded-md bg-elevated border border-line hover:border-accent/40 text-[10.5px] font-medium text-accent flex items-center gap-1 shrink-0 whitespace-nowrap"
+              >
+                <Copy className="w-3 h-3 shrink-0" />
+                Copy Script Tag
+              </button>
+            </div>
+
+            {errorsExpanded && (
+              <div className="border-t border-line/70 px-2.5 py-2 space-y-2 bg-canvas/80">
+                {browserErrors.length === 0 ? (
+                  <p className="text-[11px] text-ink-dim leading-snug">
+                    No client-side errors captured yet. Paste the copied{" "}
+                    <code className="font-mono text-ink-muted">&lt;script&gt;</code> tag into your app&apos;s HTML to capture runtime errors, rejections, and failed fetches.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSendErrorsToChat}
+                        data-testid="send-browser-errors-btn"
+                        className="flex-1 h-7 px-2.5 rounded-lg bg-err/20 border border-err/40 hover:bg-err/30 text-[11px] font-semibold text-err flex items-center justify-center gap-1.5"
+                      >
+                        <Send className="w-3 h-3 shrink-0" />
+                        Send to Antigravity
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleClearErrors()}
+                        data-testid="clear-browser-errors-btn"
+                        className="h-7 px-2.5 rounded-lg bg-elevated border border-line text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1 shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3 shrink-0" />
+                        Clear
+                      </button>
+                    </div>
+
+                    <div className="max-h-36 overflow-y-auto space-y-1.5">
+                      {browserErrors.map((err) => (
+                        <div
+                          key={err.id}
+                          data-testid="browser-error-row"
+                          className="rounded-lg bg-surface border border-line px-2 py-1.5 text-[10.5px] font-mono space-y-0.5"
+                        >
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="px-1.5 py-0.5 rounded bg-err/15 text-err uppercase text-[9px] font-bold">
+                              {err.kind}
+                            </span>
+                            {typeof err.status === "number" && err.status > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-warn/15 text-warn text-[9px] font-bold">
+                                HTTP {err.status}
+                              </span>
+                            )}
+                            <span className="text-ink-dim text-[9.5px] truncate flex-1">
+                              {err.url || ""}
+                            </span>
+                          </div>
+                          <div className="text-ink break-words leading-snug">{err.message}</div>
+                          {err.stack && (
+                            <pre className="text-ink-dim text-[9.5px] leading-tight overflow-x-auto max-h-14 m-0 whitespace-pre-wrap break-all">
+                              {err.stack}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {isLocal && activeUrl && (
           <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated/70 border border-line text-[10.5px] text-ink-muted leading-snug">

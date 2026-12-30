@@ -160,6 +160,19 @@ export class WsHub {
     return total;
   }
 
+  closeSession(sessionId: string, code = 1001, reason = "Session closed"): void {
+    const bucket = this.subscribersBySession.get(sessionId);
+    if (!bucket) return;
+    for (const sub of bucket.values()) {
+      try {
+        sub.close(code, reason);
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.subscribersBySession.delete(sessionId);
+  }
+
   closeAll(code = 1001, reason = "Server shutting down"): void {
     for (const bucket of this.subscribersBySession.values()) {
       for (const sub of bucket.values()) {

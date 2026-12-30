@@ -8,6 +8,7 @@ import { ConfigManager } from "./config/manager.ts";
 import { EventStore } from "./db/store.ts";
 import { ShadowCheckpointManager } from "./git/checkpoints.ts";
 import { JailedGitService } from "./git/service.ts";
+import { PreviewErrorBuffer } from "./runtime/preview-errors.ts";
 import { ProcessManager } from "./runtime/process-manager.ts";
 import { createBridgeApp } from "./server.ts";
 import { WsHub } from "./ws/hub.ts";
@@ -30,6 +31,7 @@ const authFlow = new AgyAuthFlowManager({
 const checkpoints = new ShadowCheckpointManager(config.projectsRoot, config.checkpointsDir, store);
 const git = new JailedGitService(config.projectsRoot, config.maxFileBytes);
 const processes = new ProcessManager(config.projectsRoot, config.maxRunningProcesses);
+const previewErrors = new PreviewErrorBuffer();
 const configManager = new ConfigManager(config.projectsRoot, config.mcpConfigPath);
 const sessions = new AcpSessionManager(config, store, hub, checkpoints);
 
@@ -44,6 +46,7 @@ const app = createBridgeApp({
   git,
   processes,
   configManager,
+  previewErrors,
 });
 
 const server = Bun.serve({

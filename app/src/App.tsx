@@ -2,11 +2,12 @@ import { lazy, Suspense, useEffect, useMemo } from "react";
 import { Code2, GitCompareArrows, KeyRound, MessageSquareText } from "lucide-react";
 import { ChatTab } from "./components/ChatTab.tsx";
 import { CodeTab } from "./components/CodeTab.tsx";
+import { DeleteProjectModal } from "./components/DeleteProjectModal.tsx";
 import { DiffsPreviewTab } from "./components/DiffsPreviewTab.tsx";
 import { GitSheet } from "./components/GitSheet.tsx";
 import { NewProjectModal } from "./components/NewProjectModal.tsx";
 import { TopBar } from "./components/TopBar.tsx";
-import { deriveSessionView } from "./lib/events.ts";
+import { deriveSessionView, normalizeToRelativePath } from "./lib/events.ts";
 import { useIdeStore } from "./store/useIdeStore.ts";
 import type { TabId } from "./types.ts";
 
@@ -20,6 +21,9 @@ const ConfigSheet = lazy(() =>
 const AuthModal = lazy(() =>
   import("./components/AuthModal.tsx").then((m) => ({ default: m.AuthModal }))
 );
+const ArtifactViewer = lazy(() =>
+  import("./components/ArtifactViewer.tsx").then((m) => ({ default: m.ArtifactViewer }))
+);
 
 export function App() {
   const activeTab = useIdeStore((s) => s.activeTab);
@@ -29,13 +33,20 @@ export function App() {
   const refreshProcesses = useIdeStore((s) => s.refreshProcesses);
   const processSheetOpen = useIdeStore((s) => s.processSheetOpen);
   const configSheetOpen = useIdeStore((s) => s.configSheetOpen);
+  const artifactsOpen = useIdeStore((s) => s.artifactsOpen);
   const authModalOpen = useIdeStore((s) => s.authModalOpen);
   const setAuthModalOpen = useIdeStore((s) => s.setAuthModalOpen);
   const bridgeReachable = useIdeStore((s) => s.bridgeReachable);
   const authenticated = useIdeStore((s) => s.authenticated);
   const events = useIdeStore((s) => s.events);
+  const projects = useIdeStore((s) => s.projects);
+  const activeProjectId = useIdeStore((s) => s.activeProjectId);
+  const gitStatus = useIdeStore((s) => s.gitStatus);
+  const resolvedDiffKeys = useIdeStore((s) => s.resolvedDiffKeys);
   const fileDirty = useIdeStore((s) => s.fileDirty);
   const toast = useIdeStore((s) => s.toast);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   useEffect(() => {
     void bootstrap();
@@ -56,11 +67,23 @@ export function App() {
 
   const { pendingCount, diffCount } = useMemo(() => {
     const view = deriveSessionView(events);
+    const activeAcp = view.diffs.filter((d) => !resolvedDiffKeys[d.id]);
+    const acpPaths = new Set(
+      activeAcp.map((d) => normalizeToRelativePath(d.path, activeProject?.path ?? null))
+    );
+    const gitCount =
+      activeProject && gitStatus?.initialized
+        ? gitStatus.unstaged.filter(
+            (f) =>
+              !resolvedDiffKeys[`git:${activeProject.id}:${f.path}`] &&
+              !acpPaths.has(f.path)
+          ).length
+        : 0;
     return {
       pendingCount: view.pendingPermissions.length,
-      diffCount: view.diffs.length,
+      diffCount: activeAcp.length + gitCount,
     };
-  }, [events]);
+  }, [events, resolvedDiffKeys, activeProject, gitStatus]);
 
   const tabs: Array<{ id: TabId; label: string; icon: typeof MessageSquareText; badge?: number; dot?: "warn" }> = [
     {
@@ -177,6 +200,7 @@ export function App() {
       </nav>
 
       <NewProjectModal />
+      <DeleteProjectModal />
       <GitSheet />
       {processSheetOpen && (
         <Suspense fallback={null}>
@@ -186,6 +210,11 @@ export function App() {
       {configSheetOpen && (
         <Suspense fallback={null}>
           <ConfigSheet />
+        </Suspense>
+      )}
+      {artifactsOpen && (
+        <Suspense fallback={null}>
+          <ArtifactViewer />
         </Suspense>
       )}
       {authModalOpen && (

@@ -13,7 +13,8 @@
     "test:phase1a": "bun run scripts/test-phase1a.ts",
     "test:phase1b": "bun run scripts/test-phase1b.ts",
     "test:phase1c": "bun run scripts/test-phase1c.ts",
-    "test:all": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c",
+    "test:v1-1": "bun run scripts/test-v1-1.ts",
+    "test:all": "bun run test:security && bun run test:phase1a && bun run test:phase1b && bun run test:phase1c && bun run test:v1-1",
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {

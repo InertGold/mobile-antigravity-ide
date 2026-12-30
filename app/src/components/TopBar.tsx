@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
+  Download,
   FolderPlus,
   Gauge,
   GitBranch,
@@ -9,8 +10,9 @@ import {
   RefreshCw,
   Server,
   Settings,
+  Trash2,
 } from "lucide-react";
-import { parseQuotaFromUsage } from "../lib/api.ts";
+import { getProjectArchiveUrl, parseQuotaFromUsage } from "../lib/api.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
 
 export function TopBar() {
@@ -18,6 +20,7 @@ export function TopBar() {
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
   const selectProject = useIdeStore((s) => s.selectProject);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
+  const setDeleteProjectTarget = useIdeStore((s) => s.setDeleteProjectTarget);
   const wsState = useIdeStore((s) => s.wsState);
   const gitStatus = useIdeStore((s) => s.gitStatus);
   const setGitSheetOpen = useIdeStore((s) => s.setGitSheetOpen);
@@ -152,6 +155,32 @@ export function TopBar() {
                   })
                 )}
               </div>
+              {activeProject && (
+                <div className="px-2 py-2 border-t border-line bg-surface/80 flex items-center gap-1.5">
+                  <a
+                    href={getProjectArchiveUrl(activeProject.name)}
+                    download={`${activeProject.name}.tar.gz`}
+                    onClick={() => setMenuOpen(false)}
+                    data-testid="project-archive-btn"
+                    className="flex-1 h-7 px-2 rounded-lg bg-canvas border border-line hover:border-accent/50 text-[11px] font-medium text-accent flex items-center justify-center gap-1 whitespace-nowrap"
+                  >
+                    <Download className="w-3 h-3 shrink-0" />
+                    Archive
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setDeleteProjectTarget(activeProject);
+                    }}
+                    data-testid="project-delete-btn"
+                    className="h-7 px-2.5 rounded-lg bg-err/10 border border-err/35 hover:bg-err/20 text-[11px] font-medium text-err flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3 shrink-0" />
+                    Delete
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

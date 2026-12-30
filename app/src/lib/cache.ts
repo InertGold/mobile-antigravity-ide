@@ -119,3 +119,19 @@ export async function setStoredActiveSessionId(
     // ignore
   }
 }
+
+export async function removeCachedProject(projectId: string): Promise<void> {
+  try {
+    await del(`${TREE_CACHE_PREFIX}${projectId}`);
+    await del(`${ACTIVE_SESSION_PREFIX}${projectId}`);
+    const filePrefix = `${FILE_CACHE_PREFIX}${projectId}:`;
+    const allKeys = await keys();
+    for (const k of allKeys) {
+      if (typeof k === "string" && k.startsWith(filePrefix)) {
+        await del(k);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}

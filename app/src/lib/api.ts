@@ -1,5 +1,7 @@
 import type {
   AllowedEnvFile,
+  ArtifactContentResponse,
+  ArtifactRecord,
   AuthStartLoginResponse,
   AuthStatusResponse,
   AuthSubmitLoginResponse,
@@ -17,12 +19,14 @@ import type {
   ManagedProcessInfo,
   McpConfig,
   McpConfigResponse,
+  PreviewErrorRecord,
   ProcessLogEntry,
   ProcessScriptsResponse,
   ProjectRecord,
   RuleFileRecord,
   SessionRecord,
   SessionRewoundPayload,
+  SkillFileRecord,
   UsageResponse,
 } from "../types.ts";
 
@@ -105,6 +109,26 @@ export async function createProject(name: string): Promise<ProjectRecord> {
     body: JSON.stringify({ name }),
   });
   return res.project;
+}
+
+export async function deleteProjectApi(
+  name: string
+): Promise<{ ok: true; deleted: string; stoppedProcesses: number }> {
+  return requestJson(`/api/projects/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getProjectArchiveUrl(name: string): string {
+  return `/api/projects/${encodeURIComponent(name)}/archive`;
+}
+
+export async function sendKeepalive(): Promise<void> {
+  try {
+    await fetch("/api/keepalive", { method: "POST", keepalive: true });
+  } catch {
+    // Ignore transient network hiccups during background keepalive
+  }
 }
 
 export async function fetchFiles(
@@ -377,6 +401,62 @@ export async function saveMcpConfig(
     method: "PUT",
     body: JSON.stringify(config),
   });
+}
+
+// ---------- v1.1: Skills, Artifacts & Preview Runtime Errors ----------
+
+export async function fetchSkillsConfig(projectName: string): Promise<SkillFileRecord[]> {
+  const params = new URLSearchParams({ project: projectName });
+  const res = await requestJson<{ skills: SkillFileRecord[] }>(`/api/config/skills?${params}`);
+  return res.skills;
+}
+
+export async function saveSkillConfig(
+  projectName: string,
+  name: string,
+  content: string
+): Promise<SkillFileRecord> {
+  const res = await requestJson<{ ok: true; skill: SkillFileRecord }>("/api/config/skills", {
+    method: "PUT",
+    body: JSON.stringify({ project: projectName, name, content }),
+  });
+  return res.skill;
+}
+
+export async function deleteSkillConfig(
+  projectName: string,
+  name: string
+): Promise<{ ok: true; name: string; deleted: true }> {
+  const params = new URLSearchParams({ project: projectName, name });
+  return requestJson(`/api/config/skills?${params}`, { method: "DELETE" });
+}
+
+export async function fetchArtifacts(projectName: string): Promise<ArtifactRecord[]> {
+  const params = new URLSearchParams({ project: projectName });
+  const res = await requestJson<{ artifacts: ArtifactRecord[] }>(`/api/artifacts?${params}`);
+  return res.artifacts;
+}
+
+export async function fetchArtifactContent(
+  projectName: string,
+  path: string
+): Promise<ArtifactContentResponse> {
+  const params = new URLSearchParams({ project: projectName, path });
+  return requestJson<ArtifactContentResponse>(`/api/artifacts/content?${params}`);
+}
+
+export async function fetchPreviewErrors(
+  projectName: string
+): Promise<{ project: string; errors: PreviewErrorRecord[]; count: number }> {
+  const params = new URLSearchParams({ project: projectName });
+  return requestJson(`/api/preview/errors?${params}`);
+}
+
+export async function clearPreviewErrors(
+  projectName: string
+): Promise<{ ok: true; project: string; cleared: number }> {
+  const params = new URLSearchParams({ project: projectName });
+  return requestJson(`/api/preview/errors?${params}`, { method: "DELETE" });
 }
 
 export async function fetchSessions(projectId?: string): Promise<SessionRecord[]> {

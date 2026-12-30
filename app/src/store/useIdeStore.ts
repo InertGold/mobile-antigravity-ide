@@ -5,6 +5,7 @@ import {
   createOrResumeSession,
   createProject,
   deleteFileEntry,
+  deleteProjectApi,
   fetchFile,
   fetchFiles,
   fetchGitStatus,
@@ -23,6 +24,7 @@ import {
   renameFileEntry,
   rewindToCheckpoint,
   saveFile,
+  sendKeepalive,
 } from "../lib/api.ts";
 import {
   getCachedFile,
@@ -32,6 +34,7 @@ import {
   getStoredActiveSessionId,
   removeCachedFile,
   removeCachedFilesByPrefix,
+  removeCachedProject,
   setCachedFile,
   setCachedTree,
   setLastEventId,
@@ -92,6 +95,12 @@ interface IdeState {
   refreshProcesses: () => Promise<void>;
   configSheetOpen: boolean;
   setConfigSheetOpen: (open: boolean) => void;
+  artifactsOpen: boolean;
+  setArtifactsOpen: (open: boolean) => void;
+  deleteProjectTarget: ProjectRecord | null;
+  setDeleteProjectTarget: (project: ProjectRecord | null) => void;
+  resolvedDiffKeys: Record<string, true>;
+  markDiffResolved: (key: string) => void;
   previewPort: string | null;
   setPreviewPort: (port: string | null) => void;
   openPreviewForPort: (port: number) => void;
@@ -134,6 +143,8 @@ interface IdeState {
   refreshProjects: () => Promise<void>;
   selectProject: (projectId: string) => Promise<void>;
   addProject: (name: string) => Promise<ProjectRecord>;
+  deleteProject: (project: ProjectRecord) => Promise<boolean>;
+  applyExternalFileSave: (relPath: string, content: string, size?: number, modifiedAt?: string) => void;
   refreshFiles: (projectId?: string) => Promise<void>;
   openFile: (path: string, switchToCode?: boolean) => Promise<void>;
   saveActiveFile: () => Promise<void>;
@@ -164,6 +175,22 @@ let wsReconnectTimer: number | null = null;
 let wsReconnectAttempt = 0;
 let wsManualClose = false;
 let toastTimer: number | null = null;
+let keepaliveTimer: number | null = null;
+const KEEPALIVE_INTERVAL_MS = 60_000;
+
+function syncKeepaliveTimer(status: SessionStatus): void {
+  const shouldKeepAlive = status === "running" || status === "awaiting_approval";
+  if (shouldKeepAlive) {
+    if (keepaliveTimer === null) {
+      keepaliveTimer = window.setInterval(() => {
+        void sendKeepalive();
+      }, KEEPALIVE_INTERVAL_MS);
+    }
+  } else if (keepaliveTimer !== null) {
+    window.clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+}
 
 function clearReconnectTimer(): void {
   if (wsReconnectTimer !== null) {
@@ -281,6 +308,9 @@ function connectWsForSession(
           }
           const nextLast = Math.max(prev.lastEventId, merged.maxId);
           void setLastEventId(frame.session_id, nextLast);
+          if (nextStatus !== prev.sessionStatus) {
+            syncKeepaliveTimer(nextStatus);
+          }
           return {
             events: merged.events,
             eventIdSet: merged.eventIdSet,
@@ -328,6 +358,7 @@ function connectWsForSession(
           if (prev.activeSessionId !== frame.sessionId) return {};
           const nextLast = Math.max(prev.lastEventId, frame.latestEventId);
           void setLastEventId(frame.sessionId, nextLast);
+          syncKeepaliveTimer(frame.status);
           return {
             sessionStatus: frame.status,
             lastEventId: nextLast,
@@ -432,6 +463,15 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   },
   configSheetOpen: false,
   setConfigSheetOpen: (configSheetOpen) => set({ configSheetOpen }),
+  artifactsOpen: false,
+  setArtifactsOpen: (artifactsOpen) => set({ artifactsOpen }),
+  deleteProjectTarget: null,
+  setDeleteProjectTarget: (deleteProjectTarget) => set({ deleteProjectTarget }),
+  resolvedDiffKeys: {},
+  markDiffResolved: (key) =>
+    set((s) => ({
+      resolvedDiffKeys: { ...s.resolvedDiffKeys, [key]: true },
+    })),
   previewPort: null,
   setPreviewPort: (previewPort) => set({ previewPort }),
   openPreviewForPort: (port) =>
@@ -537,6 +577,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   selectProject: async (projectId) => {
     closeActiveWs();
+    syncKeepaliveTimer("idle");
     void setStoredActiveProjectId(projectId);
 
     set({
@@ -547,6 +588,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       eventIdSet: {},
       lastEventId: 0,
       sessionStatus: "idle",
+      resolvedDiffKeys: {},
       wsState: get().bridgeReachable ? "ready" : "offline",
       activeFilePath: null,
       editorContent: "",
@@ -590,6 +632,72 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     set({ projectModalOpen: false });
     get().showToast("ok", `Created project ${project.name}`);
     return project;
+  },
+
+  deleteProject: async (project) => {
+    try {
+      await deleteProjectApi(project.name);
+      void removeCachedProject(project.id);
+      const wasActive = get().activeProjectId === project.id;
+      if (wasActive) {
+        closeActiveWs();
+        syncKeepaliveTimer("idle");
+      }
+      await get().refreshProjects();
+      void get().refreshProcesses();
+      set({ deleteProjectTarget: null });
+
+      if (wasActive) {
+        const nextProject = get().projects[0] ?? null;
+        if (nextProject) {
+          await get().selectProject(nextProject.id);
+        } else {
+          set({
+            activeProjectId: null,
+            activeSessionId: null,
+            sessions: [],
+            events: [],
+            eventIdSet: {},
+            lastEventId: 0,
+            sessionStatus: "idle",
+            files: [],
+            activeFilePath: null,
+            editorContent: "",
+            savedContent: "",
+            fileDirty: false,
+            gitStatus: null,
+            resolvedDiffKeys: {},
+            wsState: get().bridgeReachable ? "ready" : "offline",
+          });
+        }
+      }
+      get().showToast("ok", `Deleted project ${project.name}`);
+      return true;
+    } catch (err) {
+      get().showToast("err", err instanceof Error ? err.message : "Failed to delete project");
+      return false;
+    }
+  },
+
+  applyExternalFileSave: (relPath, content, size, modifiedAt) => {
+    const projectId = get().activeProjectId;
+    if (projectId) {
+      void setCachedFile({
+        projectId,
+        path: relPath,
+        content,
+        size: size ?? content.length,
+        modifiedAt: modifiedAt ?? new Date().toISOString(),
+      });
+    }
+    if (get().activeFilePath === relPath) {
+      set((s) => ({
+        editorContent: content,
+        savedContent: content,
+        fileDirty: false,
+        externalEditorRevision: s.externalEditorRevision + 1,
+      }));
+    }
   },
 
   refreshFiles: async (projectIdOverride) => {
@@ -934,12 +1042,14 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     if (!projectId) return;
 
     closeActiveWs();
+    syncKeepaliveTimer("idle");
     void setStoredActiveSessionId(projectId, sessionId);
     set({
       activeSessionId: sessionId,
       events: [],
       eventIdSet: {},
       lastEventId: 0,
+      resolvedDiffKeys: {},
       wsState: "reconnecting",
       sessionBusy: true,
     });
@@ -1027,7 +1137,9 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     const composed = chip
       ? chip.kind === "process_error"
         ? `${chip.title || "Dev server error logs"}:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please diagnose these errors and suggest or apply a fix."}`
-        : `Context from \`${chip.filePath}:${chip.startLine}-${chip.endLine}\`:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please inspect this code snippet."}`
+        : chip.kind === "browser_error"
+          ? `${chip.title || "Browser runtime errors"}:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please diagnose these browser runtime errors and suggest or apply a fix."}`
+          : `Context from \`${chip.filePath}:${chip.startLine}-${chip.endLine}\`:\n\`\`\`\n${chip.snippet}\n\`\`\`\n\n${rawText || "Please inspect this code snippet."}`
       : rawText;
 
     wsInstance.send(JSON.stringify({ type: "prompt", text: composed }));
@@ -1055,6 +1167,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   disconnectWs: () => {
     closeActiveWs();
+    syncKeepaliveTimer("idle");
     set({ wsState: get().bridgeReachable ? "ready" : "offline" });
   },
 }));

@@ -29,6 +29,11 @@ export class EventStore {
   private readonly stmtGetProjectById;
   private readonly stmtGetProjectByPath;
   private readonly stmtListProjects;
+  private readonly stmtDeleteCheckpointsBySession;
+  private readonly stmtDeleteEventsBySession;
+  private readonly stmtDeleteCheckpointsByProject;
+  private readonly stmtDeleteSessionsByProject;
+  private readonly stmtDeleteProject;
 
   private readonly stmtInsertSession;
   private readonly stmtGetSessionById;
@@ -127,6 +132,26 @@ export class EventStore {
       `SELECT id, name, path, created_at, last_opened_at
        FROM projects
        ORDER BY last_opened_at DESC, name ASC`
+    );
+
+    this.stmtDeleteCheckpointsBySession = this.db.query<null, [string]>(
+      `DELETE FROM checkpoints WHERE session_id = ?1`
+    );
+
+    this.stmtDeleteEventsBySession = this.db.query<null, [string]>(
+      `DELETE FROM events WHERE session_id = ?1`
+    );
+
+    this.stmtDeleteCheckpointsByProject = this.db.query<null, [string]>(
+      `DELETE FROM checkpoints WHERE project_id = ?1`
+    );
+
+    this.stmtDeleteSessionsByProject = this.db.query<null, [string]>(
+      `DELETE FROM sessions WHERE project_id = ?1`
+    );
+
+    this.stmtDeleteProject = this.db.query<null, [string]>(
+      `DELETE FROM projects WHERE id = ?1`
     );
 
     this.stmtInsertSession = this.db.query<
@@ -251,6 +276,22 @@ export class EventStore {
 
   touchProject(id: string): void {
     this.stmtTouchProject.run(Date.now(), id);
+  }
+
+  deleteProject(projectId: string): { deletedSessions: string[] } {
+    const tx = this.db.transaction((id: string) => {
+      const sessionRows = this.stmtListSessionsByProject.all(id);
+      const deletedSessions = sessionRows.map((s) => s.id);
+      for (const sid of deletedSessions) {
+        this.stmtDeleteCheckpointsBySession.run(sid);
+        this.stmtDeleteEventsBySession.run(sid);
+      }
+      this.stmtDeleteCheckpointsByProject.run(id);
+      this.stmtDeleteSessionsByProject.run(id);
+      this.stmtDeleteProject.run(id);
+      return { deletedSessions };
+    });
+    return tx(projectId);
   }
 
   createSession(projectId: string, acpSessionId: string | null = null): SessionRecord {
