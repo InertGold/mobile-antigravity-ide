@@ -3,76 +3,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { childEnvWithoutPort, redactSensitive } from "../config.ts";
 import type { ActiveModelInfo, ModelOption, UsageResponse } from "../types.ts";
+import { parseModelDisplay } from "./model-catalog.ts";
 
-const EFFORT_LABELS: Record<string, string> = {
-  none: "None",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra High",
-  max: "Max",
-};
-
-function normalizeEffortLabel(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
-  if (!cleaned) return null;
-  if (cleaned === "extrahigh" || cleaned === "xhigh") return "Extra High";
-  return EFFORT_LABELS[cleaned] ?? raw.trim();
-}
-
-/**
- * Splits an `agy` model ID/label (e.g. `gemini-helium-high` / `Gemini Helium (High)`)
- * into family + human-readable effort without fabricating missing values.
- */
-export function parseModelDisplay(
-  rawId: string | null | undefined,
-  rawLabel?: string | null,
-  rawEffort?: string | null
-): ActiveModelInfo {
-  const id = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
-  const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : null;
-
-  if (!id && !label) {
-    return {
-      id: null,
-      label: "Default model",
-      family: null,
-      effort: normalizeEffortLabel(rawEffort),
-    };
-  }
-
-  let family: string | null = null;
-  let effort = normalizeEffortLabel(rawEffort);
-
-  const labelToParse = label ?? id!;
-  const parenMatch = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(labelToParse);
-  if (parenMatch?.[1] && parenMatch[2]) {
-    family = parenMatch[1].trim();
-    if (!effort) effort = normalizeEffortLabel(parenMatch[2]);
-  } else if (label) {
-    family = label;
-  }
-
-  if (id) {
-    const idEffortMatch = /-(none|low|medium|high|xhigh|max)$/i.exec(id);
-    if (idEffortMatch?.[1]) {
-      if (!effort) effort = normalizeEffortLabel(idEffortMatch[1]);
-      if (!family) {
-        const stem = id.slice(0, idEffortMatch.index).replace(/-/g, " ");
-        family = stem.replace(/\b\w/g, (ch) => ch.toUpperCase());
-      }
-    }
-  }
-
-  const displayLabel = label ?? (family && effort ? `${family} (${effort})` : family ?? id!);
-  return {
-    id,
-    label: displayLabel,
-    family: family ?? displayLabel,
-    effort,
-  };
-}
+export { parseModelDisplay };
 
 export function parseAgyModelsOutput(stdout: string): ModelOption[] {
   const results: ModelOption[] = [];

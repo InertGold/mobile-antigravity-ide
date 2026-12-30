@@ -1,14 +1,24 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { parseModelDisplay, readConfiguredModelFromSettings } from "../cli/agy-cli.ts";
+import { readConfiguredModelFromSettings } from "../cli/agy-cli.ts";
+import {
+  mergeModelCatalog,
+  normalizeEffortLabel,
+  normalizeEffortValue,
+  parseModelDisplay,
+  resolveModelSelection,
+} from "../cli/model-catalog.ts";
 import { childEnvWithoutPort, redactSensitive, type BridgeConfig } from "../config.ts";
 import { deriveChatTitle, isGenericChatTitle, type EventStore } from "../db/store.ts";
 import { resolveProjectDir } from "../fs/jail.ts";
 import type { ShadowCheckpointManager } from "../git/checkpoints.ts";
+import { classifyAutoApproval } from "./command-safety.ts";
 import type {
   ActiveModelInfo,
   BridgeEvent,
+  ExecutionMode,
+  ModelGroup,
   ModelOption,
   PermissionRequestPayload,
   PermissionResolvedPayload,
@@ -17,6 +27,34 @@ import type {
   SessionStatus,
 } from "../types.ts";
 import type { WsHub } from "../ws/hub.ts";
+
+const SETTING_EXECUTION_MODE = "execution_mode";
+const SETTING_PREFERRED_MODEL = "preferred_model";
+
+interface PreferredModelSetting {
+  baseId: string;
+  effortValue: string | null;
+  compositeId: string | null;
+}
+
+function parseExecutionMode(raw: string | null | undefined): ExecutionMode {
+  if (raw === "auto" || raw === "always-proceed" || raw === "default") return raw;
+  return "default";
+}
+
+function acpModeForExecutionMode(mode: ExecutionMode): string {
+  return mode === "default" ? "default" : "accept-edits";
+}
+
+function pickAllowOption(
+  options: PermissionRequestPayload["options"]
+): PermissionRequestPayload["options"][number] | null {
+  return (
+    options.find((o) => o.kind === "allow_once") ??
+    options.find((o) => o.kind === "allow_always") ??
+    null
+  );
+}
 
 interface PendingPermissionEntry {
   requestId: string;
@@ -55,6 +93,7 @@ interface ManagedSession {
   pendingPermissions: Map<string, PendingPermissionEntry>;
   activeModel: ActiveModelInfo;
   availableModels: ModelOption[];
+  modelGroups: ModelGroup[];
   resolveShutdown: () => void;
   connectionPromise: Promise<void>;
   closing: boolean;
@@ -220,16 +259,26 @@ function extractPermissionToolSummary(
 }
 
 function extractModelMetadata(
-  response: unknown
-): { activeModel: ActiveModelInfo | null; availableModels: ModelOption[] } {
+  response: unknown,
+  existingGroups: ModelGroup[] = [],
+  previousActive?: ActiveModelInfo | null
+): {
+  activeModel: ActiveModelInfo | null;
+  availableModels: ModelOption[];
+  modelGroups: ModelGroup[];
+} {
   const root = asRecord(response);
-  if (!root) return { activeModel: null, availableModels: [] };
+  if (!root) {
+    return { activeModel: null, availableModels: [], modelGroups: existingGroups };
+  }
 
-  const availableModels: ModelOption[] = [];
-  const seen = new Set<string>();
+  const flatModels: ModelOption[] = [];
+  const configModels: Array<{ value: string; name: string }> = [];
+  const thoughtLevels: Array<{ value: string; name: string }> = [];
+  const seenFlat = new Set<string>();
   let currentModelId: string | null = null;
   let currentModelLabel: string | null = null;
-  let currentEffort: string | null = null;
+  let currentEffortValue: string | null = null;
 
   const modelsObj = asRecord(root.models);
   if (modelsObj) {
@@ -244,12 +293,11 @@ function extractModelMetadata(
         (typeof rec.modelId === "string" && rec.modelId.trim()) ||
         (typeof rec.id === "string" && rec.id.trim()) ||
         "";
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const rawName =
-        (typeof rec.name === "string" && rec.name.trim()) || id;
+      if (!id || seenFlat.has(id)) continue;
+      seenFlat.add(id);
+      const rawName = (typeof rec.name === "string" && rec.name.trim()) || id;
       const parsed = parseModelDisplay(id, rawName);
-      availableModels.push({
+      flatModels.push({
         id,
         name: parsed.label,
         family: parsed.family ?? parsed.label,
@@ -276,18 +324,11 @@ function extractModelMetadata(
         const cRec = asRecord(choice);
         if (!cRec) continue;
         const val = typeof cRec.value === "string" ? cRec.value.trim() : "";
-        if (!val || seen.has(val)) continue;
-        seen.add(val);
+        if (!val) continue;
         const name = typeof cRec.name === "string" && cRec.name.trim() ? cRec.name.trim() : val;
-        const parsed = parseModelDisplay(val, name);
-        availableModels.push({
-          id: val,
-          name: parsed.label,
-          family: parsed.family ?? parsed.label,
-          effort: parsed.effort,
-        });
+        configModels.push({ value: val, name });
         if (currentModelId && val === currentModelId && !currentModelLabel) {
-          currentModelLabel = parsed.label;
+          currentModelLabel = name;
         }
       }
     } else if (
@@ -296,21 +337,63 @@ function extractModelMetadata(
       optId === "thought_level" ||
       optId === "reasoning_effort"
     ) {
-      if (currentVal) currentEffort = currentVal;
+      if (currentVal) currentEffortValue = normalizeEffortValue(currentVal);
+      const opts = Array.isArray(opt.options) ? opt.options : [];
+      for (const choice of opts) {
+        const cRec = asRecord(choice);
+        if (!cRec) continue;
+        const val = typeof cRec.value === "string" ? cRec.value.trim() : "";
+        if (!val) continue;
+        const name = typeof cRec.name === "string" && cRec.name.trim() ? cRec.name.trim() : val;
+        thoughtLevels.push({ value: val, name });
+      }
     }
   }
 
+  const modelGroups = mergeModelCatalog({
+    existing: existingGroups,
+    flatModels,
+    configModels,
+    thoughtLevels,
+  });
+
   if (currentModelId && !currentModelLabel) {
-    const match = availableModels.find((m) => m.id === currentModelId);
-    if (match) currentModelLabel = match.name;
+    const flatMatch = flatModels.find((m) => m.id === currentModelId);
+    if (flatMatch) {
+      currentModelLabel = flatMatch.name;
+    } else {
+      const grpMatch = modelGroups.find((g) => g.id === currentModelId);
+      if (grpMatch) currentModelLabel = grpMatch.name;
+    }
   }
 
-  const activeModel =
-    currentModelId || currentModelLabel || currentEffort
-      ? parseModelDisplay(currentModelId, currentModelLabel, currentEffort)
-      : null;
+  let activeModel: ActiveModelInfo | null = null;
+  if (currentModelId || currentModelLabel || currentEffortValue) {
+    // Preserve previous effort when a partial config_option_update sends only base model without thought_level.
+    const resolved = resolveModelSelection(
+      modelGroups,
+      {
+        modelId: currentModelId ?? previousActive?.id ?? null,
+        baseModelId: !currentModelId ? previousActive?.baseId ?? null : null,
+        effort: currentEffortValue ?? undefined,
+      },
+      previousActive
+    );
+    activeModel = {
+      ...resolved.info,
+      ...(currentModelLabel && !resolved.info.family ? { family: currentModelLabel } : {}),
+    };
+    if (currentEffortValue && !activeModel.effortValue) {
+      activeModel.effortValue = currentEffortValue;
+      activeModel.effort = normalizeEffortLabel(currentEffortValue);
+    }
+  }
 
-  return { activeModel, availableModels };
+  return {
+    activeModel,
+    availableModels: flatModels,
+    modelGroups,
+  };
 }
 
 function safeCloneForEvent(value: unknown): unknown {
@@ -388,6 +471,7 @@ export class AcpSessionManager {
   private readonly connecting = new Map<string, Promise<ManagedSession>>();
   private lastKnownModel: ActiveModelInfo | null = null;
   private lastAvailableModels: ModelOption[] = [];
+  private lastModelGroups: ModelGroup[] = [];
 
   constructor(
     private readonly config: BridgeConfig,
@@ -395,6 +479,150 @@ export class AcpSessionManager {
     private readonly hub: WsHub,
     private readonly checkpoints?: ShadowCheckpointManager
   ) {}
+
+  getExecutionMode(): ExecutionMode {
+    return parseExecutionMode(this.store.getSetting(SETTING_EXECUTION_MODE));
+  }
+
+  private getPreferredModel(): PreferredModelSetting | null {
+    const raw = this.store.getSetting(SETTING_PREFERRED_MODEL);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<PreferredModelSetting>;
+      if (typeof parsed.baseId === "string" && parsed.baseId.trim()) {
+        return {
+          baseId: parsed.baseId.trim(),
+          effortValue:
+            typeof parsed.effortValue === "string" && parsed.effortValue.trim()
+              ? normalizeEffortValue(parsed.effortValue)
+              : null,
+          compositeId:
+            typeof parsed.compositeId === "string" && parsed.compositeId.trim()
+              ? parsed.compositeId.trim()
+              : null,
+        };
+      }
+    } catch {
+      // Ignore malformed stored preference
+    }
+    return null;
+  }
+
+  private savePreferredModel(pref: PreferredModelSetting): void {
+    this.store.setSetting(SETTING_PREFERRED_MODEL, JSON.stringify(pref));
+  }
+
+  private async applyModelToAcpSession(
+    ctx: acp.ClientContext,
+    acpSessionId: string,
+    target: { baseId: string; effortValue: string | null; compositeId: string | null }
+  ): Promise<void> {
+    let appliedModel = false;
+    let appliedEffort = target.effortValue === null;
+
+    // Prefer structured ACP session/set_config_option (base model + thought_level)
+    try {
+      await withTimeout(
+        ctx.request("session/set_config_option" as never, {
+          sessionId: acpSessionId,
+          configId: "model",
+          value: target.baseId,
+        } as never),
+        10_000,
+        "session/set_config_option(model)"
+      );
+      appliedModel = true;
+    } catch {
+      // Fall back to composite session/set_model below
+    }
+
+    if (appliedModel && target.effortValue) {
+      try {
+        await withTimeout(
+          ctx.request("session/set_config_option" as never, {
+            sessionId: acpSessionId,
+            configId: "thought_level",
+            value: target.effortValue,
+          } as never),
+          10_000,
+          "session/set_config_option(thought_level)"
+        );
+        appliedEffort = true;
+      } catch {
+        // Fall back to composite session/set_model below
+      }
+    }
+
+    if (!appliedModel || !appliedEffort) {
+      const composite = target.compositeId || (target.effortValue ? `${target.baseId}-${target.effortValue}` : target.baseId);
+      await withTimeout(
+        ctx.request("session/set_model" as never, {
+          sessionId: acpSessionId,
+          modelId: composite,
+        } as never),
+        10_000,
+        "session/set_model"
+      );
+    }
+  }
+
+  private async applyExecutionModeToAcpSession(
+    ctx: acp.ClientContext,
+    acpSessionId: string,
+    mode: ExecutionMode
+  ): Promise<void> {
+    const acpMode = acpModeForExecutionMode(mode);
+    try {
+      await withTimeout(
+        ctx.request("session/set_config_option" as never, {
+          sessionId: acpSessionId,
+          configId: "mode",
+          value: acpMode,
+        } as never),
+        3_000,
+        "session/set_config_option(mode)"
+      );
+    } catch {
+      try {
+        await withTimeout(
+          ctx.request("session/set_mode" as never, {
+            sessionId: acpSessionId,
+            modeId: acpMode,
+          } as never),
+          3_000,
+          "session/set_mode"
+        );
+      } catch {
+        // Older ACP builds may not expose runtime mode switching; bridge-side enforcement still applies.
+      }
+    }
+  }
+
+  async setExecutionMode(mode: ExecutionMode, sessionId?: string): Promise<ExecutionMode> {
+    this.store.setSetting(SETTING_EXECUTION_MODE, mode);
+    const targets = sessionId
+      ? [this.managed.get(sessionId)].filter((m): m is ManagedSession => Boolean(m && !m.closing))
+      : Array.from(this.managed.values()).filter((m) => !m.closing);
+
+    await Promise.allSettled(
+      targets.map((m) => this.applyExecutionModeToAcpSession(m.ctx, m.acpSessionId, mode))
+    );
+
+    if (sessionId && this.store.getSessionById(sessionId)) {
+      this.persistAndBroadcast(sessionId, "session_mode_update", {
+        sessionId,
+        executionMode: mode,
+      });
+    } else {
+      for (const m of targets) {
+        this.persistAndBroadcast(m.sessionId, "session_mode_update", {
+          sessionId: m.sessionId,
+          executionMode: mode,
+        });
+      }
+    }
+    return mode;
+  }
 
   /**
    * Synchronously persists to bun:sqlite BEFORE broadcasting to connected WS clients.
@@ -471,14 +699,25 @@ export class AcpSessionManager {
   }
 
   getSessionModel(sessionId: string): ActiveModelInfo {
-    const active = this.managed.get(sessionId);
+    const active = sessionId ? this.managed.get(sessionId) : undefined;
     if (active) return active.activeModel;
+    const pref = this.getPreferredModel();
+    if (pref) {
+      const groups = this.getModelGroups(sessionId);
+      return resolveModelSelection(
+        groups,
+        { modelId: pref.compositeId, baseModelId: pref.baseId, effort: pref.effortValue },
+        this.lastKnownModel
+      ).info;
+    }
     if (this.lastKnownModel) return this.lastKnownModel;
     return readConfiguredModelFromSettings() ?? {
       id: null,
+      baseId: null,
       label: "Default model",
       family: null,
       effort: null,
+      effortValue: null,
     };
   }
 
@@ -492,68 +731,82 @@ export class AcpSessionManager {
     return this.lastAvailableModels;
   }
 
+  getModelGroups(sessionId?: string, catalogFallback: ModelOption[] = []): ModelGroup[] {
+    const active = sessionId ? this.managed.get(sessionId) : undefined;
+    const existing =
+      active && active.modelGroups.length > 0 ? active.modelGroups : this.lastModelGroups;
+    return mergeModelCatalog({
+      existing,
+      flatModels: catalogFallback,
+    });
+  }
+
+  async setPreferredModel(
+    selection: { modelId?: string; baseModelId?: string; effort?: string | null },
+    catalogFallback: ModelOption[] = []
+  ): Promise<{ activeModel: ActiveModelInfo; modelGroups: ModelGroup[] }> {
+    const groups = this.getModelGroups(undefined, catalogFallback);
+    if (groups.length > 0 && this.lastModelGroups.length === 0) {
+      this.lastModelGroups = groups;
+    }
+    const resolved = resolveModelSelection(groups, selection, this.lastKnownModel);
+    this.savePreferredModel({
+      baseId: resolved.baseId,
+      effortValue: resolved.effortValue,
+      compositeId: resolved.compositeId,
+    });
+    this.lastKnownModel = resolved.info;
+    return { activeModel: resolved.info, modelGroups: groups };
+  }
+
   async setSessionModel(
     sessionId: string,
-    modelId: string,
+    selection: string | { modelId?: string; baseModelId?: string; effort?: string | null },
     catalogFallback: ModelOption[] = []
-  ): Promise<ActiveModelInfo> {
-    const trimmed = modelId.trim();
-    if (!trimmed) {
+  ): Promise<{ activeModel: ActiveModelInfo; modelGroups: ModelGroup[] }> {
+    const req =
+      typeof selection === "string" ? { modelId: selection } : selection;
+    if (!req.modelId?.trim() && !req.baseModelId?.trim()) {
       throw new BridgeSessionError("INVALID_MODEL", "Model ID is required.", 400);
     }
 
     const active = this.managed.get(sessionId);
-    const catalog =
-      (active && active.availableModels.length > 0 ? active.availableModels : null) ??
-      (this.lastAvailableModels.length > 0 ? this.lastAvailableModels : null) ??
-      catalogFallback;
-    const matched = catalog.find((m) => m.id === trimmed);
-    const nextModel = parseModelDisplay(trimmed, matched?.name ?? null);
+    const groups = this.getModelGroups(sessionId, catalogFallback);
+    const prevActive = active?.activeModel ?? this.lastKnownModel;
+    const resolved = resolveModelSelection(groups, req, prevActive);
 
     if (active && !active.closing) {
-      let applied = false;
       try {
-        await withTimeout(
-          active.ctx.request("session/set_model" as never, {
-            sessionId: active.acpSessionId,
-            modelId: trimmed,
-          } as never),
-          10_000,
-          "session/set_model"
+        await this.applyModelToAcpSession(active.ctx, active.acpSessionId, {
+          baseId: resolved.baseId,
+          effortValue: resolved.effortValue,
+          compositeId: resolved.compositeId,
+        });
+        active.activeModel = resolved.info;
+        active.modelGroups = groups;
+      } catch (err) {
+        throw new BridgeSessionError(
+          "SET_MODEL_FAILED",
+          redactSensitive(err instanceof Error ? err.message : "Failed to switch model."),
+          502
         );
-        applied = true;
-      } catch {
-        // Fallback to standard ACP session/set_config_option
-        try {
-          await withTimeout(
-            active.ctx.request("session/set_config_option" as never, {
-              sessionId: active.acpSessionId,
-              configId: "model",
-              value: trimmed,
-            } as never),
-            10_000,
-            "session/set_config_option"
-          );
-          applied = true;
-        } catch (err) {
-          throw new BridgeSessionError(
-            "SET_MODEL_FAILED",
-            redactSensitive(err instanceof Error ? err.message : "Failed to switch model."),
-            502
-          );
-        }
-      }
-      if (applied) {
-        active.activeModel = nextModel;
       }
     }
 
-    this.lastKnownModel = nextModel;
+    this.savePreferredModel({
+      baseId: resolved.baseId,
+      effortValue: resolved.effortValue,
+      compositeId: resolved.compositeId,
+    });
+    this.lastKnownModel = resolved.info;
+    if (groups.length > 0) this.lastModelGroups = groups;
+
     this.persistAndBroadcast(sessionId, "session_model_update", {
       sessionId,
-      model: nextModel,
+      model: resolved.info,
+      modelGroups: groups,
     });
-    return nextModel;
+    return { activeModel: resolved.info, modelGroups: groups };
   }
 
   getStats(): { activeSessions: number; runningTurns: number; childRssBytes: number } {
@@ -646,10 +899,14 @@ export class AcpSessionManager {
         }
         const managed = managedRef;
         if (managed && updateType === "config_option_update") {
-          const meta = extractModelMetadata({ configOptions: (params.update as { configOptions?: unknown }).configOptions });
-          if (meta.availableModels.length > 0) {
-            managed.availableModels = meta.availableModels;
-            this.lastAvailableModels = meta.availableModels;
+          const meta = extractModelMetadata(
+            { configOptions: (params.update as { configOptions?: unknown }).configOptions },
+            managed.modelGroups,
+            managed.activeModel
+          );
+          if (meta.modelGroups.length > 0) {
+            managed.modelGroups = meta.modelGroups;
+            this.lastModelGroups = meta.modelGroups;
           }
           if (meta.activeModel) {
             managed.activeModel = meta.activeModel;
@@ -657,6 +914,7 @@ export class AcpSessionManager {
             this.persistAndBroadcast(sessionId, "session_model_update", {
               sessionId,
               model: meta.activeModel,
+              modelGroups: managed.modelGroups,
             });
           }
         }
@@ -774,6 +1032,34 @@ export class AcpSessionManager {
           signal.addEventListener("abort", onAbort, { once: true });
           entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
 
+          // Respect persisted execution mode (Request Review / Auto / Always Proceed).
+          // On Linux Codespaces without OS sandboxing, `agy` may still emit requestPermission
+          // even when accept-edits is set; safely auto-approve allowlisted workspace commands in Auto mode.
+          const currentMode = this.getExecutionMode();
+          if (currentMode === "always-proceed" || currentMode === "auto") {
+            const allowOpt = pickAllowOption(normalizedOptions);
+            const decision =
+              currentMode === "always-proceed"
+                ? { safe: true, reason: "Always Proceed mode" }
+                : classifyAutoApproval(payload, managed.projectPath);
+
+            if (allowOpt && decision.safe) {
+              const resolvedPayload: PermissionResolvedPayload = {
+                requestId: uniqueRequestId,
+                acpRequestId,
+                outcome: { outcome: "selected", optionId: allowOpt.optionId },
+                selectedKind: allowOpt.kind,
+                reason: "auto_approved",
+                autoApproved: true,
+                safetyReason: decision.reason,
+                title: summary.title,
+                command: summary.command,
+              };
+              this.persistAndBroadcast(sessionId, "permission_resolved", resolvedPayload);
+              return { outcome: resolvedPayload.outcome };
+            }
+          }
+
           // Record and persist permission payload BEFORE broadcasting awaiting_approval
           // so no client can ever see "Approval needed" without the full payload.
           managed.pendingPermissions.set(uniqueRequestId, entry);
@@ -841,21 +1127,63 @@ export class AcpSessionManager {
             this.store.updateSessionAcpId(sessionId, acpSessionId);
           }
 
-          const modelMeta = extractModelMetadata(sessionInitResponse);
+          const modelMeta = extractModelMetadata(
+            sessionInitResponse,
+            this.lastModelGroups,
+            this.lastKnownModel
+          );
           if (modelMeta.availableModels.length > 0) {
             this.lastAvailableModels = modelMeta.availableModels;
           }
-          const initialModel =
+          if (modelMeta.modelGroups.length > 0) {
+            this.lastModelGroups = modelMeta.modelGroups;
+          }
+
+          let initialModel =
             modelMeta.activeModel ??
             this.lastKnownModel ??
             readConfiguredModelFromSettings() ?? {
               id: null,
+              baseId: null,
               label: "Default model",
               family: null,
               effort: null,
+              effortValue: null,
             };
-          if (modelMeta.activeModel) {
-            this.lastKnownModel = modelMeta.activeModel;
+
+          // Apply user's persisted pre-session model & effort preference before the first prompt.
+          const prefModel = this.getPreferredModel();
+          if (prefModel) {
+            const resolvedPref = resolveModelSelection(
+              modelMeta.modelGroups,
+              {
+                modelId: prefModel.compositeId,
+                baseModelId: prefModel.baseId,
+                effort: prefModel.effortValue,
+              },
+              initialModel
+            );
+            try {
+              await this.applyModelToAcpSession(ctx, acpSessionId, {
+                baseId: resolvedPref.baseId,
+                effortValue: resolvedPref.effortValue,
+                compositeId: resolvedPref.compositeId,
+              });
+              initialModel = resolvedPref.info;
+            } catch {
+              // Keep ACP's reported model if preference cannot be applied on this build.
+            }
+          }
+
+          // Apply user's persisted execution mode (default vs accept-edits for auto/always-proceed).
+          // Skip unnecessary RPC when already in Request Review ("default") mode.
+          const persistedMode = this.getExecutionMode();
+          if (persistedMode !== "default") {
+            await this.applyExecutionModeToAcpSession(ctx, acpSessionId, persistedMode);
+          }
+
+          if (initialModel.id || initialModel.baseId) {
+            this.lastKnownModel = initialModel;
           }
 
           const managed: ManagedSession = {
@@ -875,6 +1203,7 @@ export class AcpSessionManager {
             pendingPermissions: new Map(),
             activeModel: initialModel,
             availableModels: modelMeta.availableModels,
+            modelGroups: modelMeta.modelGroups,
             resolveShutdown,
             connectionPromise: Promise.resolve(),
             closing: false,

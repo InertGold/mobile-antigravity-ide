@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   ChatTab,
+  ExecutionModePill,
   formatSessionTitle,
   ModelEffortPill,
   PermissionApprovalCard,
@@ -167,5 +168,17 @@ describe("ChatTab sticky permission approval bar", () => {
     );
     expect(defaultHtml).toContain("Default model");
     expect(defaultHtml).not.toContain("·");
+  });
+
+  test("renders ExecutionModePill for Review, Auto, and Always Proceed modes", () => {
+    expect(
+      renderToStaticMarkup(<ExecutionModePill mode="default" onClick={() => {}} />)
+    ).toContain(">Review<");
+    expect(
+      renderToStaticMarkup(<ExecutionModePill mode="auto" onClick={() => {}} />)
+    ).toContain(">Auto<");
+    expect(
+      renderToStaticMarkup(<ExecutionModePill mode="always-proceed" onClick={() => {}} />)
+    ).toContain(">Proceed<");
   });
 });

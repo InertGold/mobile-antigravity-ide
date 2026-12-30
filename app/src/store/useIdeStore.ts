@@ -27,6 +27,8 @@ import {
   rewindToCheckpoint,
   saveFile,
   sendKeepalive,
+  setExecutionModeApi,
+  setPreferredModel,
   setSessionModel,
 } from "../lib/api.ts";
 import {
@@ -51,9 +53,11 @@ import type {
   CodeContextChip,
   ConfigTabId,
   DiffSubTab,
+  ExecutionMode,
   FileEntry,
   GitStatusResponse,
   ManagedProcessInfo,
+  ModelGroup,
   ModelOption,
   PermissionRequestPayload,
   ProjectRecord,
@@ -106,10 +110,14 @@ interface IdeState {
   setConfigSheetOpen: (open: boolean, tab?: ConfigTabId) => void;
   activeModel: ActiveModelInfo | null;
   availableModels: ModelOption[];
+  modelGroups: ModelGroup[];
+  executionMode: ExecutionMode;
   modelsLoading: boolean;
   modelSwitching: boolean;
+  modeSwitching: boolean;
   refreshModels: (sessionId?: string) => Promise<void>;
-  selectModel: (modelId: string) => Promise<boolean>;
+  selectModel: (selection: { modelId?: string; baseModelId?: string; effort?: string | null }) => Promise<boolean>;
+  setExecutionMode: (mode: ExecutionMode) => Promise<boolean>;
   artifactsOpen: boolean;
   setArtifactsOpen: (open: boolean) => void;
   deleteProjectTarget: ProjectRecord | null;
@@ -325,6 +333,8 @@ function connectWsForSession(
           let nextPending = prev.serverPendingPermissions;
           let nextSessions = prev.sessions;
           let nextActiveModel = prev.activeModel;
+          let nextModelGroups = prev.modelGroups;
+          let nextExecutionMode = prev.executionMode;
           if (frame.type === "session_status") {
             const p = frame.payload as { status?: SessionStatus } | null;
             if (p?.status) nextStatus = p.status;
@@ -347,9 +357,24 @@ function connectWsForSession(
               );
             }
           } else if (frame.type === "session_model_update") {
-            const p = frame.payload as { model?: ActiveModelInfo | null } | null;
+            const p = frame.payload as {
+              model?: ActiveModelInfo | null;
+              modelGroups?: ModelGroup[];
+            } | null;
             if (p?.model && typeof p.model.label === "string") {
               nextActiveModel = p.model;
+            }
+            if (Array.isArray(p?.modelGroups) && p.modelGroups.length > 0) {
+              nextModelGroups = p.modelGroups;
+            }
+          } else if (frame.type === "session_mode_update") {
+            const p = frame.payload as { executionMode?: ExecutionMode } | null;
+            if (
+              p?.executionMode === "default" ||
+              p?.executionMode === "auto" ||
+              p?.executionMode === "always-proceed"
+            ) {
+              nextExecutionMode = p.executionMode;
             }
           } else if (frame.type === "session/request_permission") {
             const parsed = normalizePermissionRequest(frame.payload, frame.session_id);
@@ -382,6 +407,8 @@ function connectWsForSession(
             sessionStatus: nextStatus,
             sessions: nextSessions,
             activeModel: nextActiveModel,
+            modelGroups: nextModelGroups,
+            executionMode: nextExecutionMode,
             serverPendingPermissions: nextPending,
             pendingCountOverride: nextPending.length,
           };
@@ -442,6 +469,7 @@ function connectWsForSession(
             pendingCountOverride: replayedPending.length || frame.pendingPermissionRequestIds.length,
             permissionSyncError: null,
             ...(frame.model ? { activeModel: frame.model } : {}),
+            ...(frame.executionMode ? { executionMode: frame.executionMode } : {}),
           };
         });
         if (needsResync) {
@@ -552,8 +580,11 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     })),
   activeModel: null,
   availableModels: [],
+  modelGroups: [],
+  executionMode: "default",
   modelsLoading: false,
   modelSwitching: false,
+  modeSwitching: false,
   refreshModels: async (sessionIdOverride) => {
     const sid = sessionIdOverride ?? get().activeSessionId ?? undefined;
     set({ modelsLoading: true });
@@ -561,28 +592,33 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       const res = await fetchModels(sid);
       set((s) => ({
         availableModels: Array.isArray(res.models) ? res.models : s.availableModels,
+        modelGroups:
+          Array.isArray(res.modelGroups) && res.modelGroups.length > 0
+            ? res.modelGroups
+            : s.modelGroups,
         activeModel: res.activeModel ?? s.activeModel,
+        executionMode: res.executionMode ?? s.executionMode,
         modelsLoading: false,
       }));
     } catch {
       set({ modelsLoading: false });
     }
   },
-  selectModel: async (modelId) => {
-    let sessionId = get().activeSessionId;
-    const projectId = get().activeProjectId;
-    if (!sessionId && projectId) {
-      await get().startNewSession(projectId);
-      sessionId = get().activeSessionId;
-    }
-    if (!sessionId) {
-      get().showToast("err", "Open or start a chat session first to switch models.");
-      return false;
-    }
+  selectModel: async (selection) => {
+    const sessionId = get().activeSessionId;
     set({ modelSwitching: true });
     try {
-      const res = await setSessionModel(sessionId, modelId);
-      set({ activeModel: res.model, modelSwitching: false });
+      const res = sessionId
+        ? await setSessionModel(sessionId, selection)
+        : await setPreferredModel(selection);
+      set((s) => ({
+        activeModel: res.model,
+        modelGroups:
+          Array.isArray(res.modelGroups) && res.modelGroups.length > 0
+            ? res.modelGroups
+            : s.modelGroups,
+        modelSwitching: false,
+      }));
       get().showToast(
         "ok",
         `Model set to ${res.model.family || res.model.label}${res.model.effort ? ` (${res.model.effort})` : ""}`
@@ -591,6 +627,26 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     } catch (err) {
       set({ modelSwitching: false });
       get().showToast("err", err instanceof Error ? err.message : "Failed to switch model");
+      return false;
+    }
+  },
+  setExecutionMode: async (mode) => {
+    const sessionId = get().activeSessionId;
+    set({ modeSwitching: true });
+    try {
+      const res = await setExecutionModeApi(mode, sessionId);
+      set({ executionMode: res.executionMode, modeSwitching: false });
+      const label =
+        res.executionMode === "auto"
+          ? "Auto mode enabled"
+          : res.executionMode === "always-proceed"
+            ? "Always Proceed enabled"
+            : "Request Review enabled";
+      get().showToast("ok", label);
+      return true;
+    } catch (err) {
+      set({ modeSwitching: false });
+      get().showToast("err", err instanceof Error ? err.message : "Failed to update mode");
       return false;
     }
   },
@@ -684,6 +740,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         pendingCountOverride: normalizedPending.length,
         permissionSyncError: null,
         ...(snapshot.model ? { activeModel: snapshot.model } : {}),
+        ...(snapshot.executionMode ? { executionMode: snapshot.executionMode } : {}),
         ...(snapshot.session?.title
           ? {
               sessions: get().sessions.map((s) =>
@@ -1321,6 +1378,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         pendingCountOverride: snapshotPending.length,
         sessionBusy: false,
         ...(snapshot?.model ? { activeModel: snapshot.model } : {}),
+        ...(snapshot?.executionMode ? { executionMode: snapshot.executionMode } : {}),
         ...(snapshot?.session?.title
           ? {
               sessions: get().sessions.map((s) =>

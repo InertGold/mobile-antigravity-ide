@@ -31,7 +31,7 @@ describe("agy model and thinking effort parsing", () => {
     });
     expect(parsed[1]).toEqual({
       id: "gemini-helium-xhigh",
-      name: "Gemini Helium (XHigh)",
+      name: "Gemini Helium (Extra High)",
       family: "Gemini Helium",
       effort: "Extra High",
     });
@@ -46,21 +46,27 @@ describe("agy model and thinking effort parsing", () => {
   test("does not fabricate effort or model when missing", () => {
     expect(parseModelDisplay(null, null, null)).toEqual({
       id: null,
+      baseId: null,
       label: "Default model",
       family: null,
       effort: null,
+      effortValue: null,
     });
     expect(parseModelDisplay("custom-model", "Custom Model", null)).toEqual({
       id: "custom-model",
+      baseId: "custom-model",
       label: "Custom Model",
       family: "Custom Model",
       effort: null,
+      effortValue: null,
     });
     expect(parseModelDisplay("gemini-helium-low")).toEqual({
       id: "gemini-helium-low",
+      baseId: "gemini-helium",
       label: "Gemini Helium (Low)",
       family: "Gemini Helium",
       effort: "Low",
+      effortValue: "low",
     });
   });
 
@@ -81,9 +87,11 @@ describe("agy model and thinking effort parsing", () => {
       const model = readConfiguredModelFromSettings(home);
       expect(model).toEqual({
         id: "gemini-4-hydrogen-medium",
+        baseId: "gemini-4-hydrogen",
         label: "Gemini 4 Hydrogen (Medium)",
         family: "Gemini 4 Hydrogen",
         effort: "Medium",
+        effortValue: "medium",
       });
       expect(JSON.stringify(model)).not.toContain("super-secret-token");
       expect(JSON.stringify(model)).not.toContain("user@example.com");

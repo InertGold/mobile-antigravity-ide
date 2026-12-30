@@ -3,6 +3,7 @@ import type { EventStore } from "../db/store.ts";
 import type {
   ActiveModelInfo,
   BridgeEvent,
+  ExecutionMode,
   PermissionRequestPayload,
   SessionStatus,
   WsEventFrame,
@@ -46,7 +47,8 @@ export class WsHub {
     status: SessionStatus,
     pendingPermissionRequestIds: string[],
     pendingPermissions: PermissionRequestPayload[] = [],
-    model?: ActiveModelInfo | null
+    model?: ActiveModelInfo | null,
+    executionMode?: ExecutionMode
   ): { replayedCount: number; latestEventId: number } {
     const key = getSocketKey(ws);
     const sub: Subscriber = {
@@ -99,6 +101,7 @@ export class WsHub {
       pendingPermissionRequestIds: effectivePendingIds,
       pendingPermissions,
       ...(model ? { model } : {}),
+      ...(executionMode ? { executionMode } : {}),
     };
 
     if (!safeSend(sub, replayDone)) {

@@ -16,11 +16,13 @@ import {
   RotateCcw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Terminal,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import {
   classifyPermissionActions,
@@ -32,7 +34,12 @@ import {
   type ToolCallItem,
 } from "../lib/events.ts";
 import { useIdeStore } from "../store/useIdeStore.ts";
-import type { ActiveModelInfo, CheckpointRecord, PermissionRequestPayload } from "../types.ts";
+import type {
+  ActiveModelInfo,
+  CheckpointRecord,
+  ExecutionMode,
+  PermissionRequestPayload,
+} from "../types.ts";
 import { RewindSheet } from "./RewindSheet.tsx";
 import { SimpleMarkdown } from "./SimpleMarkdown.tsx";
 
@@ -63,6 +70,38 @@ export function ModelEffortPill({
         </>
       )}
       <ChevronDown className="w-3 h-3 text-ink-dim shrink-0" />
+    </button>
+  );
+}
+
+export function ExecutionModePill({
+  mode,
+  onClick,
+}: {
+  mode: ExecutionMode;
+  onClick: () => void;
+}) {
+  const label =
+    mode === "auto" ? "Auto" : mode === "always-proceed" ? "Proceed" : "Review";
+  const Icon =
+    mode === "auto" ? Zap : mode === "always-proceed" ? ShieldAlert : ShieldCheck;
+  const toneClass =
+    mode === "auto"
+      ? "border-ok/35 bg-ok/10 text-ok"
+      : mode === "always-proceed"
+        ? "border-warn/40 bg-warn/10 text-warn"
+        : "border-line bg-canvas text-ink-muted hover:text-ink";
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-testid="chat-mode-pill"
+      aria-label={`Command execution mode: ${label}. Tap to change.`}
+      className={`h-6 px-2 rounded-full border text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors ${toneClass}`}
+    >
+      <Icon className="w-3 h-3 shrink-0" />
+      <span>{label}</span>
     </button>
   );
 }
@@ -149,6 +188,7 @@ export function ChatTab() {
   const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
   const setConfigSheetOpen = useIdeStore((s) => s.setConfigSheetOpen);
   const activeModel = useIdeStore((s) => s.activeModel);
+  const executionMode = useIdeStore((s) => s.executionMode);
   const openFile = useIdeStore((s) => s.openFile);
   const openPreviewForPort = useIdeStore((s) => s.openPreviewForPort);
   const rewindSession = useIdeStore((s) => s.rewindSession);
@@ -470,18 +510,40 @@ export function ChatTab() {
               case "tool":
                 return <ToolCallCard key={item.id} tool={item.tool} />;
 
-              case "permission_resolved":
+              case "permission_resolved": {
+                const isAuto = Boolean(item.payload.autoApproved || item.payload.reason === "auto_approved");
+                const summaryText =
+                  item.payload.command?.trim() ||
+                  item.payload.title?.trim() ||
+                  (item.payload.outcome.outcome === "selected"
+                    ? item.payload.outcome.optionId
+                    : "cancelled");
                 return (
                   <div
                     key={item.id}
-                    className="flex items-center gap-2 text-[11.5px] text-ink-muted px-2.5 py-1.5 rounded-lg bg-surface border border-line"
+                    data-testid={isAuto ? "permission-auto-approved-badge" : "permission-resolved-row"}
+                    className={`flex items-center gap-2 text-[11.5px] px-2.5 py-1.5 rounded-lg border ${
+                      isAuto
+                        ? "bg-ok/10 border-ok/30 text-ink"
+                        : "bg-surface border-line text-ink-muted"
+                    }`}
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0" />
-                    <span className="truncate">
-                      Permission {item.payload.outcome.outcome === "selected" ? item.payload.outcome.optionId : "cancelled"}
+                    {isAuto ? (
+                      <Zap className="w-3.5 h-3.5 text-ok shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-ok shrink-0" />
+                    )}
+                    {isAuto && (
+                      <span className="px-1.5 py-0.5 rounded bg-ok/20 text-ok text-[9.5px] font-semibold uppercase tracking-wide shrink-0">
+                        Auto-approved
+                      </span>
+                    )}
+                    <span className="truncate font-mono text-[11px] flex-1" title={item.payload.safetyReason || summaryText}>
+                      {summaryText}
                     </span>
                   </div>
                 );
+              }
 
               case "turn_complete":
                 return (
@@ -579,6 +641,10 @@ export function ChatTab() {
         <div className="mb-1.5 flex items-center justify-between gap-2 min-w-0">
           <ModelEffortPill
             model={activeModel}
+            onClick={() => setConfigSheetOpen(true, "model")}
+          />
+          <ExecutionModePill
+            mode={executionMode}
             onClick={() => setConfigSheetOpen(true, "model")}
           />
         </div>

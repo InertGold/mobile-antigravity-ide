@@ -149,7 +149,11 @@ export interface PermissionResolvedPayload {
   acpRequestId: string | number | null;
   outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
   selectedKind?: string | null;
-  reason: "user" | "timeout" | "cancel" | "disconnect" | "shutdown";
+  reason: "user" | "timeout" | "cancel" | "disconnect" | "shutdown" | "auto_approved";
+  autoApproved?: boolean;
+  safetyReason?: string | null;
+  title?: string | null;
+  command?: string | null;
 }
 
 export interface WsEventFrame<TPayload = unknown> {
@@ -161,6 +165,20 @@ export interface WsEventFrame<TPayload = unknown> {
   created_at: number;
 }
 
+export type ExecutionMode = "default" | "auto" | "always-proceed";
+
+export interface EffortOption {
+  value: string;
+  label: string;
+}
+
+export interface ModelGroup {
+  id: string;
+  name: string;
+  efforts: EffortOption[];
+  variantIds?: Record<string, string>;
+}
+
 export interface ModelOption {
   id: string;
   name: string;
@@ -170,9 +188,11 @@ export interface ModelOption {
 
 export interface ActiveModelInfo {
   id: string | null;
+  baseId?: string | null;
   label: string;
   family: string | null;
   effort: string | null;
+  effortValue?: string | null;
 }
 
 export interface WsReplayCompleteFrame {
@@ -185,6 +205,7 @@ export interface WsReplayCompleteFrame {
   pendingPermissionRequestIds: string[];
   pendingPermissions?: PermissionRequestPayload[];
   model?: ActiveModelInfo | null;
+  executionMode?: ExecutionMode;
 }
 
 export interface SessionStateResponse {
@@ -193,6 +214,7 @@ export interface SessionStateResponse {
   latestEventId: number;
   pendingPermissions: PermissionRequestPayload[];
   model?: ActiveModelInfo;
+  executionMode?: ExecutionMode;
 }
 
 export interface WsErrorFrame {

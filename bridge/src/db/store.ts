@@ -141,6 +141,12 @@ export class EventStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     this.stmtInsertProject = this.db.query<ProjectRecord, [string, string, string, number, number]>(
@@ -464,6 +470,23 @@ export class EventStore {
   getCheckpoint(sessionId: string, checkpointId: string): CheckpointRecord | null {
     const row = this.stmtGetCheckpoint.get(sessionId, checkpointId);
     return row ? mapCheckpointRow(row) : null;
+  }
+
+  getSetting(key: string): string | null {
+    const row = this.db
+      .query<{ value: string }, [string]>(`SELECT value FROM settings WHERE key = ?1`)
+      .get(key);
+    return row?.value ?? null;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .query<null, [string, string, number]>(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, Date.now());
   }
 
   close(): void {

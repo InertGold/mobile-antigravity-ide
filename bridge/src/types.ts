@@ -13,6 +13,7 @@ export type StoredEventType =
   | "session_info_update"
   | "session_title_updated"
   | "session_model_update"
+  | "session_mode_update"
   | "available_commands_update"
   | "session/request_permission"
   | "permission_resolved"
@@ -24,6 +25,20 @@ export type StoredEventType =
   | "session_rewound"
   | string;
 
+export type ExecutionMode = "default" | "auto" | "always-proceed";
+
+export interface EffortOption {
+  value: string;
+  label: string;
+}
+
+export interface ModelGroup {
+  id: string;
+  name: string;
+  efforts: EffortOption[];
+  variantIds?: Record<string, string>;
+}
+
 export interface ModelOption {
   id: string;
   name: string;
@@ -33,13 +48,27 @@ export interface ModelOption {
 
 export interface ActiveModelInfo {
   id: string | null;
+  baseId?: string | null;
   label: string;
   family: string | null;
   effort: string | null;
+  effortValue?: string | null;
 }
 
-export const SetSessionModelRequestSchema = z.object({
-  modelId: z.string().trim().min(1, "modelId is required.").max(128),
+export const SetSessionModelRequestSchema = z
+  .object({
+    modelId: z.string().trim().min(1).max(128).optional(),
+    baseModelId: z.string().trim().min(1).max(128).optional(),
+    effort: z.string().trim().min(1).max(32).nullable().optional(),
+  })
+  .refine((v) => Boolean(v.modelId || v.baseModelId), {
+    message: "Either modelId or baseModelId is required.",
+  });
+
+export const ExecutionModeSchema = z.enum(["default", "auto", "always-proceed"]);
+
+export const SetExecutionModeRequestSchema = z.object({
+  mode: ExecutionModeSchema,
 });
 
 export interface ProjectRecord {
@@ -582,6 +611,7 @@ export interface WsReplayCompleteFrame {
   pendingPermissionRequestIds: string[];
   pendingPermissions: PermissionRequestPayload[];
   model?: ActiveModelInfo | null;
+  executionMode?: ExecutionMode;
 }
 
 export interface SessionStateResponse {
@@ -590,6 +620,7 @@ export interface SessionStateResponse {
   latestEventId: number;
   pendingPermissions: PermissionRequestPayload[];
   model: ActiveModelInfo;
+  executionMode: ExecutionMode;
 }
 
 export interface WsErrorFrame {
@@ -635,5 +666,9 @@ export interface PermissionResolvedPayload {
   acpRequestId: string | number | null;
   outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
   selectedKind?: string | null;
-  reason: "user" | "timeout" | "cancel" | "disconnect" | "shutdown";
+  reason: "user" | "timeout" | "cancel" | "disconnect" | "shutdown" | "auto_approved";
+  autoApproved?: boolean;
+  safetyReason?: string | null;
+  title?: string | null;
+  command?: string | null;
 }

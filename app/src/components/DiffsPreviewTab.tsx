@@ -6,6 +6,8 @@ import { EditorView, lineNumbers } from "@codemirror/view";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   ExternalLink,
@@ -253,6 +255,28 @@ export function DiffsPreviewTab() {
   );
 }
 
+export function toggleCollapsedId(
+  current: Record<string, true>,
+  id: string
+): Record<string, true> {
+  if (current[id]) {
+    const next = { ...current };
+    delete next[id];
+    return next;
+  }
+  return { ...current, [id]: true };
+}
+
+export function setAllCollapsedIds(
+  ids: string[],
+  collapse: boolean
+): Record<string, true> {
+  if (!collapse) return {};
+  const next: Record<string, true> = {};
+  for (const id of ids) next[id] = true;
+  return next;
+}
+
 function DiffsList({
   diffs,
   loading,
@@ -271,6 +295,7 @@ function DiffsList({
   const refreshFiles = useIdeStore((s) => s.refreshFiles);
   const markDiffResolved = useIdeStore((s) => s.markDiffResolved);
   const applyExternalFileSave = useIdeStore((s) => s.applyExternalFileSave);
+  const [collapsedIds, setCollapsedIds] = useState<Record<string, true>>({});
 
   const persistDiffChange = useCallback(
     async (
@@ -340,12 +365,51 @@ function DiffsList({
     );
   }
 
+  const allCollapsed = diffs.length > 0 && diffs.every((d) => Boolean(collapsedIds[d.id]));
+
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
+      {diffs.length >= 2 && (
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <span className="text-[11px] font-medium text-ink-muted tabular-nums">
+            {diffs.length} files changed
+          </span>
+          <button
+            type="button"
+            data-testid="diffs-toggle-all-btn"
+            onClick={() =>
+              setCollapsedIds(
+                setAllCollapsedIds(
+                  diffs.map((d) => d.id),
+                  !allCollapsed
+                )
+              )
+            }
+            className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1"
+          >
+            {allCollapsed ? (
+              <>
+                <ChevronDown className="w-3.5 h-3.5" />
+                Expand All
+              </>
+            ) : (
+              <>
+                <ChevronRight className="w-3.5 h-3.5" />
+                Collapse All
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {diffs.map((diff) => (
         <DiffCard
           key={diff.id}
           diff={diff}
+          collapsed={Boolean(collapsedIds[diff.id])}
+          onToggleCollapse={() =>
+            setCollapsedIds((cur) => toggleCollapsedId(cur, diff.id))
+          }
           onOpenInCode={() => onOpenInCode(diff.relPath)}
           onSaveDoc={async (prevDoc, nextDoc, remainingChunks) => {
             const ok = await persistDiffChange(diff, prevDoc, nextDoc, "Reverted hunk");
@@ -373,14 +437,78 @@ function DiffsList({
   );
 }
 
+export function DiffCardHeader({
+  relPath,
+  source,
+  added,
+  removed,
+  collapsed,
+  onToggleCollapse,
+  onOpenInCode,
+}: {
+  relPath: string;
+  source: "acp" | "git";
+  added: number;
+  removed: number;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onOpenInCode: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <button
+        type="button"
+        onClick={onToggleCollapse}
+        data-testid="diff-card-toggle"
+        aria-expanded={!collapsed}
+        className="min-w-0 flex-1 flex items-center gap-1.5 text-left py-0.5 rounded-lg hover:bg-hover/40 transition-colors"
+      >
+        {collapsed ? (
+          <ChevronRight className="w-4 h-4 text-ink-dim shrink-0" />
+        ) : (
+          <ChevronDown className="w-4 h-4 text-ink-dim shrink-0" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[12px] font-mono text-ink truncate">{relPath}</span>
+            <span className="px-1.5 py-0.5 rounded bg-canvas border border-line text-[9px] font-mono text-ink-dim uppercase shrink-0">
+              {source}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-[10.5px] font-mono mt-0.5">
+            <span className="text-ok">+{added}</span>
+            <span className="text-err">-{removed}</span>
+          </div>
+        </div>
+      </button>
+      <button
+        type="button"
+        onClick={(ev) => {
+          ev.stopPropagation();
+          onOpenInCode();
+        }}
+        data-testid="diff-open-in-code"
+        className="h-7 px-2 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-accent flex items-center gap-1 shrink-0"
+      >
+        <Code2 className="w-3.5 h-3.5" />
+        Code
+      </button>
+    </div>
+  );
+}
+
 function DiffCard({
   diff,
+  collapsed,
+  onToggleCollapse,
   onOpenInCode,
   onSaveDoc,
   onAllChunksAccepted,
   onRevertFile,
 }: {
   diff: UnifiedDiffEntry;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   onOpenInCode: () => void;
   onSaveDoc: (prevDoc: string, nextDoc: string, remainingChunks: number) => Promise<boolean>;
   onAllChunksAccepted: () => void;
@@ -394,66 +522,61 @@ function DiffCard({
     <div
       data-testid="diff-card"
       data-diff-path={diff.relPath}
+      data-collapsed={collapsed ? "true" : "false"}
       className="rounded-xl bg-surface border border-line overflow-hidden"
     >
-      <div className="px-3 py-2 bg-elevated border-b border-line space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[12px] font-mono text-ink truncate">{diff.relPath}</span>
-              <span className="px-1.5 py-0.5 rounded bg-canvas border border-line text-[9px] font-mono text-ink-dim uppercase shrink-0">
-                {diff.source}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 text-[10.5px] font-mono mt-0.5">
-              <span className="text-ok">+{stats.added}</span>
-              <span className="text-err">-{stats.removed}</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenInCode}
-            data-testid="diff-open-in-code"
-            className="h-7 px-2 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-accent flex items-center gap-1 shrink-0"
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            Code
-          </button>
-        </div>
+      <div
+        className={`px-3 py-2 bg-elevated space-y-1.5 ${
+          collapsed ? "" : "border-b border-line"
+        }`}
+      >
+        <DiffCardHeader
+          relPath={diff.relPath}
+          source={diff.source}
+          added={stats.added}
+          removed={stats.removed}
+          collapsed={collapsed}
+          onToggleCollapse={onToggleCollapse}
+          onOpenInCode={onOpenInCode}
+        />
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={busy}
-            data-testid="diff-revert-file-btn"
-            onClick={() => {
-              setBusy(true);
-              void onRevertFile(currentDocRef.current).finally(() => setBusy(false));
-            }}
-            className="flex-1 h-7 px-2 rounded-lg bg-err/10 border border-err/35 hover:bg-err/20 text-[11px] font-semibold text-err flex items-center justify-center gap-1 disabled:opacity-40"
-          >
-            <RotateCcw className="w-3 h-3 shrink-0" />
-            Revert File
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            data-testid="diff-accept-all-btn"
-            onClick={onAllChunksAccepted}
-            className="flex-1 h-7 px-2 rounded-lg bg-ok/10 border border-ok/35 hover:bg-ok/20 text-[11px] font-semibold text-ok flex items-center justify-center gap-1 disabled:opacity-40"
-          >
-            <Check className="w-3 h-3 shrink-0" />
-            Accept All
-          </button>
-        </div>
+        {!collapsed && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busy}
+              data-testid="diff-revert-file-btn"
+              onClick={() => {
+                setBusy(true);
+                void onRevertFile(currentDocRef.current).finally(() => setBusy(false));
+              }}
+              className="flex-1 h-7 px-2 rounded-lg bg-err/10 border border-err/35 hover:bg-err/20 text-[11px] font-semibold text-err flex items-center justify-center gap-1 disabled:opacity-40"
+            >
+              <RotateCcw className="w-3 h-3 shrink-0" />
+              Revert File
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              data-testid="diff-accept-all-btn"
+              onClick={onAllChunksAccepted}
+              className="flex-1 h-7 px-2 rounded-lg bg-ok/10 border border-ok/35 hover:bg-ok/20 text-[11px] font-semibold text-ok flex items-center justify-center gap-1 disabled:opacity-40"
+            >
+              <Check className="w-3 h-3 shrink-0" />
+              Accept All
+            </button>
+          </div>
+        )}
       </div>
 
-      <UnifiedDiffEditor
-        diff={diff}
-        currentDocRef={currentDocRef}
-        onSaveDoc={onSaveDoc}
-        onAllChunksAccepted={onAllChunksAccepted}
-      />
+      {!collapsed && (
+        <UnifiedDiffEditor
+          diff={diff}
+          currentDocRef={currentDocRef}
+          onSaveDoc={onSaveDoc}
+          onAllChunksAccepted={onAllChunksAccepted}
+        />
+      )}
     </div>
   );
 }

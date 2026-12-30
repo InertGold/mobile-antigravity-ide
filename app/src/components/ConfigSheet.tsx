@@ -13,9 +13,12 @@ import {
   Save,
   Server,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   deleteRuleConfig,
@@ -34,8 +37,10 @@ import type {
   AllowedEnvFile,
   ConfigTabId,
   EnvEntry,
+  ExecutionMode,
   McpConfig,
   McpServerEntry,
+  ModelGroup,
   RuleFileRecord,
   SkillFileRecord,
 } from "../types.ts";
@@ -153,7 +158,7 @@ export function ConfigSheet() {
 
         {/* Active Panel */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          {tab === "model" && <ModelTab onSelected={() => setOpen(false)} />}
+          {tab === "model" && <ModelTab />}
           {tab === "env" && <EnvTab projectName={activeProject?.name ?? null} />}
           {tab === "rules" && <RulesTab projectName={activeProject?.name ?? null} />}
           {tab === "skills" && <SkillsTab projectName={activeProject?.name ?? null} />}
@@ -164,19 +169,79 @@ export function ConfigSheet() {
   );
 }
 
-// ==================== MODEL TAB ====================
+// ==================== MODEL & AGENT TAB ====================
 
-function ModelTab({ onSelected }: { onSelected: () => void }) {
+const EXECUTION_MODE_OPTIONS: Array<{
+  id: ExecutionMode;
+  label: string;
+  desc: string;
+  tone: "default" | "auto" | "warn";
+}> = [
+  {
+    id: "default",
+    label: "Request Review",
+    desc: "Always pause for Allow / Deny before running commands.",
+    tone: "default",
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    desc: "Auto-run safe workspace commands (build, test, lint, reads). Still review risky or outside-project commands.",
+    tone: "auto",
+  },
+  {
+    id: "always-proceed",
+    label: "Always Proceed",
+    desc: "Opt-in: auto-approve all permission requests without pausing.",
+    tone: "warn",
+  },
+];
+
+function findSelectedModelGroup(
+  groups: ModelGroup[],
+  activeBaseId: string | null | undefined,
+  activeId: string | null | undefined
+): ModelGroup | null {
+  if (activeBaseId) {
+    const exact = groups.find((g) => g.id === activeBaseId);
+    if (exact) return exact;
+  }
+  if (activeId) {
+    const byId = groups.find((g) => g.id === activeId);
+    if (byId) return byId;
+    const byVariant = groups.find(
+      (g) => g.variantIds && Object.values(g.variantIds).includes(activeId)
+    );
+    if (byVariant) return byVariant;
+  }
+  return groups[0] ?? null;
+}
+
+function ModelTab() {
   const activeModel = useIdeStore((s) => s.activeModel);
-  const availableModels = useIdeStore((s) => s.availableModels);
+  const modelGroups = useIdeStore((s) => s.modelGroups);
+  const executionMode = useIdeStore((s) => s.executionMode);
   const modelsLoading = useIdeStore((s) => s.modelsLoading);
   const modelSwitching = useIdeStore((s) => s.modelSwitching);
+  const modeSwitching = useIdeStore((s) => s.modeSwitching);
   const refreshModels = useIdeStore((s) => s.refreshModels);
   const selectModel = useIdeStore((s) => s.selectModel);
+  const setExecutionMode = useIdeStore((s) => s.setExecutionMode);
 
   useEffect(() => {
     void refreshModels();
   }, [refreshModels]);
+
+  const selectedGroup = findSelectedModelGroup(
+    modelGroups,
+    activeModel?.baseId,
+    activeModel?.id
+  );
+  const selectedEffortValue =
+    activeModel?.effortValue ??
+    (selectedGroup?.efforts.some((e) => e.value === "high")
+      ? "high"
+      : selectedGroup?.efforts[0]?.value ?? null);
 
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
@@ -204,60 +269,166 @@ function ModelTab({ onSelected }: { onSelected: () => void }) {
         </button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-1.5">
-        {modelsLoading && availableModels.length === 0 ? (
-          <div className="rounded-xl bg-canvas/70 border border-line px-4 py-6 text-center text-[12px] text-ink-muted">
-            Loading available models…
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4">
+        {/* Base Models (one card per model — zero duplicate effort cards) */}
+        <section className="space-y-1.5">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-dim px-0.5">
+            Model
           </div>
-        ) : availableModels.length === 0 ? (
-          <div className="rounded-xl bg-canvas/70 border border-line px-4 py-6 text-center text-[12px] text-ink-muted">
-            No model list reported by Antigravity yet. Using default model.
-          </div>
-        ) : (
-          availableModels.map((model) => {
-            const isActive =
-              Boolean(activeModel?.id && activeModel.id === model.id) ||
-              (!activeModel?.id && activeModel?.label === model.name);
-            return (
-              <button
-                key={model.id}
-                type="button"
-                disabled={modelSwitching}
-                data-testid={`model-option-${model.id}`}
-                onClick={async () => {
-                  const ok = await selectModel(model.id);
-                  if (ok) onSelected();
-                }}
-                className={`w-full min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors disabled:opacity-50 ${
-                  isActive
-                    ? "bg-[#121926] border-accent/50 text-ink"
-                    : "bg-elevated border-line hover:border-line-strong text-ink"
-                }`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[13px] font-medium truncate">{model.family}</span>
-                    {model.effort && (
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${
-                          isActive
-                            ? "bg-accent/20 text-accent"
-                            : "bg-canvas border border-line text-ink-muted"
-                        }`}
-                      >
-                        {model.effort}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[10.5px] font-mono text-ink-dim truncate mt-0.5">
-                    {model.id}
-                  </div>
-                </div>
-                {isActive && <Check className="w-4 h-4 text-accent shrink-0" />}
-              </button>
-            );
-          })
+          {modelsLoading && modelGroups.length === 0 ? (
+            <div className="rounded-xl bg-canvas/70 border border-line px-4 py-5 text-center text-[12px] text-ink-muted">
+              Loading available models…
+            </div>
+          ) : modelGroups.length === 0 ? (
+            <div className="rounded-xl bg-canvas/70 border border-line px-4 py-5 text-center text-[12px] text-ink-muted">
+              No model list reported by Antigravity yet. Using default model.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {modelGroups.map((group) => {
+                const isActive = selectedGroup?.id === group.id;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    disabled={modelSwitching}
+                    data-testid={`model-group-${group.id}`}
+                    onClick={() => {
+                      const nextEffort =
+                        selectedEffortValue &&
+                        group.efforts.some((e) => e.value === selectedEffortValue)
+                          ? selectedEffortValue
+                          : group.efforts.some((e) => e.value === "high")
+                            ? "high"
+                            : group.efforts[0]?.value ?? null;
+                      void selectModel({
+                        baseModelId: group.id,
+                        effort: nextEffort,
+                      });
+                    }}
+                    className={`w-full min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors disabled:opacity-50 ${
+                      isActive
+                        ? "bg-[#121926] border-accent/55 text-ink"
+                        : "bg-elevated border-line hover:border-line-strong text-ink"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium truncate">{group.name}</div>
+                      <div className="text-[10.5px] font-mono text-ink-dim truncate mt-0.5">
+                        {group.id}
+                        {group.efforts.length > 0
+                          ? ` · ${group.efforts.length} effort levels`
+                          : ""}
+                      </div>
+                    </div>
+                    {isActive && <Check className="w-4 h-4 text-accent shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Dedicated Thinking Effort Segmented Selector (hidden if selected model has no effort levels) */}
+        {selectedGroup && selectedGroup.efforts.length > 0 && (
+          <section className="space-y-1.5" data-testid="thinking-effort-section">
+            <div className="flex items-center justify-between px-0.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-dim">
+                Thinking Effort
+              </span>
+              <span className="text-[10.5px] text-ink-muted truncate max-w-[180px]">
+                {selectedGroup.name}
+              </span>
+            </div>
+            <div
+              className="grid gap-1 p-1 rounded-xl bg-canvas border border-line"
+              style={{
+                gridTemplateColumns: `repeat(${Math.min(selectedGroup.efforts.length, 4)}, minmax(0, 1fr))`,
+              }}
+            >
+              {selectedGroup.efforts.map((eff) => {
+                const active = selectedEffortValue === eff.value;
+                return (
+                  <button
+                    key={eff.value}
+                    type="button"
+                    disabled={modelSwitching}
+                    data-testid={`effort-option-${eff.value}`}
+                    onClick={() =>
+                      void selectModel({
+                        baseModelId: selectedGroup.id,
+                        effort: eff.value,
+                      })
+                    }
+                    className={`h-9 px-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap truncate disabled:opacity-50 ${
+                      active
+                        ? "bg-accent text-[#061224] shadow-sm"
+                        : "text-ink-muted hover:text-ink hover:bg-elevated"
+                    }`}
+                  >
+                    {eff.label === "Extra High" ? "XHigh" : eff.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         )}
+
+        {/* Command Execution / Permissions Mode */}
+        <section className="space-y-1.5 pt-1 border-t border-line" data-testid="execution-mode-section">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-dim px-0.5 pt-1.5">
+            Command Execution
+          </div>
+          <div className="space-y-1.5">
+            {EXECUTION_MODE_OPTIONS.map((opt) => {
+              const active = executionMode === opt.id;
+              const Icon =
+                opt.id === "auto"
+                  ? Zap
+                  : opt.id === "always-proceed"
+                    ? ShieldAlert
+                    : ShieldCheck;
+              const activeClasses =
+                opt.tone === "auto"
+                  ? "bg-ok/10 border-ok/45 text-ink"
+                  : opt.tone === "warn"
+                    ? "bg-warn/10 border-warn/45 text-ink"
+                    : "bg-[#121926] border-accent/55 text-ink";
+              const iconColor =
+                opt.tone === "auto"
+                  ? "text-ok"
+                  : opt.tone === "warn"
+                    ? "text-warn"
+                    : "text-accent";
+
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={modeSwitching}
+                  data-testid={`execution-mode-${opt.id}`}
+                  onClick={() => void setExecutionMode(opt.id)}
+                  className={`w-full px-3 py-2.5 rounded-xl border text-left flex items-start gap-2.5 transition-colors disabled:opacity-50 ${
+                    active
+                      ? activeClasses
+                      : "bg-elevated border-line hover:border-line-strong text-ink"
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${active ? iconColor : "text-ink-dim"}`} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-semibold">{opt.label}</span>
+                      {active && <Check className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} />}
+                    </div>
+                    <p className="text-[11px] text-ink-muted leading-snug m-0 mt-0.5">
+                      {opt.desc}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
       </div>
     </div>
   );

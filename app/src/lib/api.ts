@@ -20,6 +20,8 @@ import type {
   McpConfig,
   McpConfigResponse,
   ActiveModelInfo,
+  ExecutionMode,
+  ModelGroup,
   ModelOption,
   PreviewErrorRecord,
   ProcessLogEntry,
@@ -469,24 +471,59 @@ export async function fetchPreviewPorts(): Promise<number[]> {
 
 export async function fetchModels(
   sessionId?: string
-): Promise<{ activeModel: ActiveModelInfo | null; models: ModelOption[] }> {
+): Promise<{
+  activeModel: ActiveModelInfo | null;
+  models: ModelOption[];
+  modelGroups?: ModelGroup[];
+  executionMode?: ExecutionMode;
+}> {
   const url = sessionId
     ? `/api/models?${new URLSearchParams({ sessionId })}`
     : "/api/models";
-  return requestJson<{ activeModel: ActiveModelInfo | null; models: ModelOption[] }>(url);
+  return requestJson<{
+    activeModel: ActiveModelInfo | null;
+    models: ModelOption[];
+    modelGroups?: ModelGroup[];
+    executionMode?: ExecutionMode;
+  }>(url);
 }
 
 export async function setSessionModel(
   sessionId: string,
-  modelId: string
-): Promise<{ ok: true; model: ActiveModelInfo }> {
-  return requestJson<{ ok: true; model: ActiveModelInfo }>(
+  selection: { modelId?: string; baseModelId?: string; effort?: string | null }
+): Promise<{ ok: true; model: ActiveModelInfo; modelGroups?: ModelGroup[] }> {
+  return requestJson<{ ok: true; model: ActiveModelInfo; modelGroups?: ModelGroup[] }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/model`,
     {
       method: "PUT",
-      body: JSON.stringify({ modelId }),
+      body: JSON.stringify(selection),
     }
   );
+}
+
+export async function setPreferredModel(
+  selection: { modelId?: string; baseModelId?: string; effort?: string | null }
+): Promise<{ ok: true; model: ActiveModelInfo; modelGroups?: ModelGroup[] }> {
+  return requestJson<{ ok: true; model: ActiveModelInfo; modelGroups?: ModelGroup[] }>(
+    "/api/preferences/model",
+    {
+      method: "PUT",
+      body: JSON.stringify(selection),
+    }
+  );
+}
+
+export async function setExecutionModeApi(
+  mode: ExecutionMode,
+  sessionId?: string | null
+): Promise<{ ok: true; executionMode: ExecutionMode }> {
+  const url = sessionId
+    ? `/api/sessions/${encodeURIComponent(sessionId)}/mode`
+    : "/api/preferences/mode";
+  return requestJson<{ ok: true; executionMode: ExecutionMode }>(url, {
+    method: "PUT",
+    body: JSON.stringify({ mode }),
+  });
 }
 
 export async function fetchSessions(projectId?: string): Promise<SessionRecord[]> {

@@ -49,6 +49,7 @@ import {
   PutRuleRequestSchema,
   PutSkillRequestSchema,
   RenameFileRequestSchema,
+  SetExecutionModeRequestSchema,
   SetSessionModelRequestSchema,
   StartProcessRequestSchema,
   WsClientMessageSchema,
@@ -1069,12 +1070,14 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
     const status = sessions.getSessionStatus(sessionId);
     const pendingPermissions = sessions.getPendingPermissions(sessionId);
     const model = sessions.getSessionModel(sessionId);
+    const executionMode = sessions.getExecutionMode();
     const body: SessionStateResponse = {
       session: { ...session, status },
       status,
       latestEventId: store.getLatestEventId(sessionId),
       pendingPermissions,
       model,
+      executionMode,
     };
     return c.json(body);
   });
@@ -1082,11 +1085,69 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
   app.get("/api/models", async (c) => {
     const sessionId = c.req.query("sessionId") || undefined;
     const acpModels = sessions.getAvailableModels(sessionId);
-    const models = acpModels.length > 0 ? acpModels : await cli.listModels();
-    const activeModel = sessionId
-      ? sessions.getSessionModel(sessionId)
-      : sessions.getSessionModel("");
-    return c.json({ activeModel, models });
+    const cliModels = await cli.listModels();
+    const models = acpModels.length > 0 ? acpModels : cliModels;
+    const modelGroups = sessions.getModelGroups(sessionId, models);
+    const activeModel = sessions.getSessionModel(sessionId ?? "");
+    const executionMode = sessions.getExecutionMode();
+    return c.json({ activeModel, models, modelGroups, executionMode });
+  });
+
+  app.get("/api/preferences", (c) => {
+    return c.json({
+      executionMode: sessions.getExecutionMode(),
+      activeModel: sessions.getSessionModel(""),
+    });
+  });
+
+  app.put("/api/preferences/model", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SetSessionModelRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const fallbackModels =
+      sessions.getAvailableModels().length > 0 ? [] : await cli.listModels();
+    const result = await sessions.setPreferredModel(parsed.data, fallbackModels);
+    return c.json({
+      ok: true,
+      model: result.activeModel,
+      modelGroups: result.modelGroups,
+    });
+  });
+
+  app.put("/api/preferences/mode", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SetExecutionModeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const executionMode = await sessions.setExecutionMode(parsed.data.mode);
+    return c.json({ ok: true, executionMode });
+  });
+
+  app.put("/api/sessions/:id/mode", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = store.getSessionById(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found." }, 404);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SetExecutionModeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const executionMode = await sessions.setExecutionMode(parsed.data.mode, sessionId);
+    return c.json({ ok: true, executionMode });
   });
 
   app.put("/api/sessions/:id/model", async (c) => {
@@ -1107,12 +1168,16 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       sessions.getAvailableModels(sessionId).length > 0
         ? []
         : await cli.listModels();
-    const model = await sessions.setSessionModel(
+    const result = await sessions.setSessionModel(
       sessionId,
-      parsed.data.modelId,
+      parsed.data,
       fallbackModels
     );
-    return c.json({ ok: true, model });
+    return c.json({
+      ok: true,
+      model: result.activeModel,
+      modelGroups: result.modelGroups,
+    });
   });
 
   app.post("/api/sessions", async (c) => {
@@ -1683,6 +1748,7 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
         // Includes full unresolved permission payloads so reconnects/tab switches never lose prompts.
         const pendingPermissions = sessions.getPendingPermissions(sessionId);
         const model = sessions.getSessionModel(sessionId);
+        const executionMode = sessions.getExecutionMode();
         hub.replayAndSubscribe(
           sessionId,
           ws,
@@ -1690,7 +1756,8 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
           sessions.getSessionStatus(sessionId),
           pendingPermissions.map((p) => p.requestId),
           pendingPermissions,
-          model
+          model,
+          executionMode
         );
       },
       onMessage(evt, ws) {
