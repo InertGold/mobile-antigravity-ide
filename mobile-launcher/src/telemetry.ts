@@ -179,3 +179,79 @@ export function getStatusPresentation(
 export function formatEllipsis(label: string): string {
   return label.replace(/\.{3}$/, "…");
 }
+
+export interface LiveStatusInput {
+  state: string | null | undefined;
+  isWorking?: boolean;
+  isStopping?: boolean;
+  progressLabel?: string | null;
+}
+
+export function resolveLiveStatusPresentation(
+  input: LiveStatusInput,
+): StatusPresentation {
+  if (input.isStopping || input.state === "ShuttingDown") {
+    return {
+      label: "STOPPING",
+      tone: "stopping",
+      dotClass: "bg-[#38bdf8]",
+      textClass: "text-[#7dd3fc]",
+    };
+  }
+
+  if (input.isWorking) {
+    if (input.progressLabel === "Creating Devbox...") {
+      return {
+        label: "CREATING",
+        tone: "waking",
+        dotClass: "bg-[#f59e0b]",
+        textClass: "text-[#fbbf24]",
+      };
+    }
+
+    if (input.progressLabel === "Starting Bridge...") {
+      return {
+        label: "CONNECTING",
+        tone: "waking",
+        dotClass: "bg-[#f59e0b]",
+        textClass: "text-[#fbbf24]",
+      };
+    }
+
+    if (input.progressLabel !== "Ready") {
+      return {
+        label: "WAKING",
+        tone: "waking",
+        dotClass: "bg-[#f59e0b]",
+        textClass: "text-[#fbbf24]",
+      };
+    }
+  }
+
+  return getStatusPresentation(input.state);
+}
+
+export function formatStatusStripProgress(
+  progressLabel: string | null | undefined,
+  port: number,
+): string {
+  if (progressLabel === "Starting Bridge...") {
+    return `Waiting for bridge on :${port}…`;
+  }
+  return formatEllipsis(progressLabel ?? "Working…");
+}
+
+export function getBusyPrimaryCtaLabel(options: {
+  isStopping?: boolean;
+  isWorking?: boolean;
+  progressLabel?: string | null;
+  state?: string | null;
+}): string {
+  if (options.isStopping || options.state === "ShuttingDown") {
+    return "Stopping…";
+  }
+  if (options.isWorking && options.progressLabel === "Starting Bridge...") {
+    return "Connecting…";
+  }
+  return "Starting…";
+}

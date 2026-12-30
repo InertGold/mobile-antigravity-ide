@@ -40,8 +40,11 @@ import {
 import {
   formatEllipsis,
   formatMachineSpec,
+  formatStatusStripProgress,
+  getBusyPrimaryCtaLabel,
   getMachineRawLabel,
   getStatusPresentation,
+  resolveLiveStatusPresentation,
 } from "./telemetry.ts";
 
 describe("Device Flow authentication", () => {
@@ -1084,6 +1087,80 @@ describe("Telemetry formatting and launcher metadata", () => {
     assert.equal(
       REPO_LINKS.issues,
       "https://github.com/InertGold/mobile-antigravity-ide/issues",
+    );
+  });
+
+  it("overrides beacon state while creating, waking, connecting, or stopping and formats busy CTA labels", () => {
+    const waking = resolveLiveStatusPresentation({
+      state: "Shutdown",
+      isWorking: true,
+      progressLabel: "Waking Devbox...",
+    });
+    assert.equal(waking.label, "WAKING");
+    assert.equal(waking.tone, "waking");
+
+    const creating = resolveLiveStatusPresentation({
+      state: null,
+      isWorking: true,
+      progressLabel: "Creating Devbox...",
+    });
+    assert.equal(creating.label, "CREATING");
+    assert.equal(creating.tone, "waking");
+
+    const connecting = resolveLiveStatusPresentation({
+      state: "Available",
+      isWorking: true,
+      progressLabel: "Starting Bridge...",
+    });
+    assert.equal(connecting.label, "CONNECTING");
+    assert.equal(connecting.tone, "waking");
+
+    const stopping = resolveLiveStatusPresentation({
+      state: "Available",
+      isStopping: true,
+    });
+    assert.equal(stopping.label, "STOPPING");
+    assert.equal(stopping.tone, "stopping");
+
+    const idleAvailable = resolveLiveStatusPresentation({
+      state: "Available",
+      isWorking: false,
+      isStopping: false,
+    });
+    assert.equal(idleAvailable.label, "AVAILABLE");
+    assert.equal(idleAvailable.tone, "available");
+
+    assert.equal(
+      formatStatusStripProgress("Starting Bridge...", 8787),
+      "Waiting for bridge on :8787…",
+    );
+    assert.equal(
+      formatStatusStripProgress("Waking Devbox...", 8787),
+      "Waking Devbox…",
+    );
+
+    assert.equal(
+      getBusyPrimaryCtaLabel({
+        isWorking: true,
+        progressLabel: "Waking Devbox...",
+        state: "Shutdown",
+      }),
+      "Starting…",
+    );
+    assert.equal(
+      getBusyPrimaryCtaLabel({
+        isWorking: true,
+        progressLabel: "Starting Bridge...",
+        state: "Available",
+      }),
+      "Connecting…",
+    );
+    assert.equal(
+      getBusyPrimaryCtaLabel({
+        isStopping: true,
+        state: "Available",
+      }),
+      "Stopping…",
     );
   });
 });

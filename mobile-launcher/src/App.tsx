@@ -73,10 +73,11 @@ import {
   writePref,
 } from "./native.ts";
 import {
-  formatEllipsis,
   formatMachineSpec,
+  formatStatusStripProgress,
+  getBusyPrimaryCtaLabel,
   getMachineRawLabel,
-  getStatusPresentation,
+  resolveLiveStatusPresentation,
 } from "./telemetry.ts";
 
 type Screen = "booting" | "welcome" | "device" | "dashboard";
@@ -91,31 +92,31 @@ const FOCUS_RING_DANGER =
 function BrandMark() {
   return (
     <div
-      className="instrument-mark flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px]"
+      className="instrument-mark flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px]"
       aria-hidden="true"
     >
       <svg
-        width="22"
-        height="22"
-        viewBox="0 0 24 24"
+        width="32"
+        height="32"
+        viewBox="2.5 2.5 19 19"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
       >
         <path
           d="M5.5 14.5C4.5 11.4 6.2 7.8 9.6 6.2C13 4.6 17 5.7 18.7 8.8"
           stroke="#f1f5f9"
-          strokeWidth="2"
+          strokeWidth="2.1"
           strokeLinecap="round"
         />
         <path
           d="M18.6 10.6C19.3 13.7 17.5 17 14.2 18.4C10.9 19.7 7.2 18.6 5.6 15.8"
           stroke="#7c8aa0"
-          strokeWidth="1.5"
+          strokeWidth="1.65"
           strokeLinecap="round"
           strokeDasharray="2 3"
         />
-        <circle cx="12" cy="12" r="2.5" fill="#f1f5f9" />
-        <circle cx="18.7" cy="8.8" r="1.7" fill="#94a3b8" />
+        <circle cx="12" cy="12" r="2.7" fill="#f1f5f9" />
+        <circle cx="18.7" cy="8.8" r="1.9" fill="#94a3b8" />
       </svg>
     </div>
   );
@@ -933,17 +934,19 @@ export function App() {
     isStopping ||
     isPrimaryCtaDisabledForState(codespace?.state);
 
-  const showPrimarySpinner =
-    isWorking || isStopping || Boolean(transitionalLabel);
-
   const primaryCtaLabel = useMemo(() => {
-    if (isStopping) return "Stopping Devbox…";
-    if (isWorking && progressLabel) return formatEllipsis(progressLabel);
-    if (transitionalLabel) return formatEllipsis(transitionalLabel);
+    if (isPrimaryCtaBusy) {
+      return getBusyPrimaryCtaLabel({
+        isStopping,
+        isWorking,
+        progressLabel,
+        state: codespace?.state,
+      });
+    }
     if (!codespace) return "Create Workspace";
     if (isCodespaceRunning(codespace.state)) return "Open IDE";
     return "Wake & Open IDE";
-  }, [codespace, isStopping, isWorking, progressLabel, transitionalLabel]);
+  }, [codespace, isPrimaryCtaBusy, isStopping, isWorking, progressLabel]);
 
   const showStopButton =
     Boolean(codespace) &&
@@ -952,8 +955,14 @@ export function App() {
         codespace?.state !== "ShuttingDown"));
 
   const statusMeta = useMemo(
-    () => getStatusPresentation(codespace?.state ?? null),
-    [codespace?.state],
+    () =>
+      resolveLiveStatusPresentation({
+        state: codespace?.state ?? null,
+        isWorking,
+        isStopping,
+        progressLabel,
+      }),
+    [codespace?.state, isStopping, isWorking, progressLabel],
   );
 
   const computeSpec = useMemo(
@@ -975,7 +984,9 @@ export function App() {
   const userInitial = (user?.login?.charAt(0) || "G").toUpperCase();
 
   const hasActiveProgressBanner =
-    isWorking || (Boolean(progressLabel) && progressLabel !== "Ready");
+    isWorking ||
+    (Boolean(progressLabel) && progressLabel !== "Ready") ||
+    Boolean(transitionalLabel && codespace?.state !== "ShuttingDown");
   const isShuttingDownBanner =
     isStopping || codespace?.state === "ShuttingDown";
   const showCardErrorBanner = statusMeta.tone === "error";
@@ -986,6 +997,12 @@ export function App() {
     isShuttingDownBanner ||
     showCardErrorBanner ||
     showCardInfoBanner;
+
+  const progressBannerText = useMemo(
+    () =>
+      formatStatusStripProgress(progressLabel ?? transitionalLabel, IDE_PORT),
+    [progressLabel, transitionalLabel],
+  );
 
   const workspaceHeading =
     codespace?.display_name || codespace?.name || "No workspace yet";
@@ -1085,24 +1102,24 @@ export function App() {
     <div className="pt-safe pb-safe flex min-h-dvh w-full flex-col bg-[#090d16] text-[#f1f5f9]">
       <main className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-5">
         <header className="pb-5 pt-2">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <BrandMark />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <h1
                   translate="no"
-                  className="truncate text-[19px] font-bold leading-none tracking-[-0.025em] text-[#f1f5f9]"
+                  className="whitespace-nowrap pb-0.5 text-[25px] font-bold leading-[1.15] tracking-[-0.03em] text-[#f1f5f9]"
                 >
                   Zero Gravity
                 </h1>
                 <span
                   translate="no"
-                  className="instrument-well shrink-0 rounded-[6px] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-tight tabular-nums text-[#94a3b8]"
+                  className="instrument-well shrink-0 rounded-[6px] px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums text-[#94a3b8]"
                 >
                   v{LAUNCHER_VERSION}
                 </span>
               </div>
-              <p className="mt-1.5 truncate whitespace-nowrap text-[13px] font-medium leading-none text-[#7c8aa0]">
+              <p className="mt-0.5 whitespace-nowrap pb-0.5 text-[13px] font-medium leading-normal text-[#7c8aa0]">
                 Mobile IDE for Antigravity
               </p>
             </div>
@@ -1145,68 +1162,65 @@ export function App() {
 
         {screen === "welcome" && (
           <section className="flex flex-col">
-            <h2 className="text-balance text-[21px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]">
-              Your cloud devbox, on your phone.
-            </h2>
-            <p className="mt-2 text-[14px] leading-relaxed text-[#94a3b8]">
-              Connect your GitHub account to provision and launch a personal
-              Linux workspace inside your own Codespaces quota.
+            <p className="text-[14px] leading-relaxed text-[#94a3b8]">
+              Self-hosted Linux IDE running inside your own GitHub Codespace.
             </p>
 
-            <div className="instrument-card mt-5 overflow-hidden rounded-[14px]">
+            <div className="instrument-card mt-4 overflow-hidden rounded-[14px]">
               <ol className="divide-y divide-[rgba(255,255,255,0.08)]">
-                <li className="flex items-start gap-3.5 px-4 py-3.5">
-                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                <li className="flex items-center gap-3 px-4 py-3">
+                  <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
                     01
                   </span>
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
-                      Authorize with GitHub
-                    </p>
-                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
-                      Device code sign-in scoped to Codespaces and profile only.
-                    </p>
-                  </div>
+                  <p className="min-w-0 text-[13px] leading-snug text-[#94a3b8]">
+                    <span className="font-semibold text-[#f1f5f9]">
+                      Sign in with GitHub
+                    </span>
+                    <span aria-hidden="true" className="mx-1.5 text-[#7c8aa0]">
+                      ·
+                    </span>
+                    <span className="whitespace-nowrap">Device flow</span>
+                  </p>
                 </li>
-                <li className="flex items-start gap-3.5 px-4 py-3.5">
-                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                <li className="flex items-center gap-3 px-4 py-3">
+                  <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
                     02
                   </span>
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
+                  <p className="min-w-0 text-[13px] leading-snug text-[#94a3b8]">
+                    <span className="font-semibold text-[#f1f5f9]">
                       Boot a 2-core Devbox
-                    </p>
-                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
-                      Provisions on demand with a{" "}
-                      <span className="font-mono text-[12px] tabular-nums text-[#f1f5f9]">
-                        {DEFAULT_IDLE_TIMEOUT_MINUTES}m
-                      </span>{" "}
-                      auto-stop guard.
-                    </p>
-                  </div>
+                    </span>
+                    <span aria-hidden="true" className="mx-1.5 text-[#7c8aa0]">
+                      ·
+                    </span>
+                    <span className="whitespace-nowrap font-mono text-[12px] tabular-nums">
+                      {DEFAULT_IDLE_TIMEOUT_MINUTES}m auto-stop
+                    </span>
+                  </p>
                 </li>
-                <li className="flex items-start gap-3.5 px-4 py-3.5">
-                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                <li className="flex items-center gap-3 px-4 py-3">
+                  <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
                     03
                   </span>
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
-                      Sign in with Google &amp; code
-                    </p>
-                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
-                      Authenticate Antigravity directly inside the opened IDE.
-                    </p>
-                  </div>
+                  <p className="min-w-0 text-[13px] leading-snug text-[#94a3b8]">
+                    <span className="font-semibold text-[#f1f5f9]">
+                      Sign in with Google
+                    </span>
+                    <span aria-hidden="true" className="mx-1.5 text-[#7c8aa0]">
+                      ·
+                    </span>
+                    <span className="whitespace-nowrap">Inside the IDE</span>
+                  </p>
                 </li>
               </ol>
             </div>
 
-            <div className="mt-5">
+            <div className="mt-4">
               <button
                 type="button"
                 disabled={isStartingAuth}
                 onClick={() => void handleStartSignIn()}
-                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] disabled:opacity-70 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] disabled:border disabled:border-[rgba(255,255,255,0.1)] disabled:bg-[#141c2b] disabled:text-[#94a3b8] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
               >
                 {isStartingAuth ? (
                   <>
@@ -1218,7 +1232,7 @@ export function App() {
                 )}
               </button>
 
-              <p className="mt-3 flex items-center justify-center gap-1.5 text-center font-mono text-[11px] text-[#7c8aa0]">
+              <p className="mt-2.5 flex items-center justify-center gap-1.5 text-center font-mono text-[11px] text-[#7c8aa0]">
                 <ShieldCheck
                   aria-hidden="true"
                   className="h-3.5 w-3.5 shrink-0 text-[#94a3b8]"
@@ -1227,7 +1241,7 @@ export function App() {
               </p>
             </div>
 
-            <div className="mt-6 border-y border-[rgba(255,255,255,0.08)]">
+            <div className="mt-5 border-y border-[rgba(255,255,255,0.08)]">
               {advancedAccordion}
             </div>
           </section>
@@ -1424,13 +1438,13 @@ export function App() {
               <div className="px-4 py-4">
                 <h2
                   translate={codespace ? "no" : undefined}
-                  className="truncate text-[21px] font-bold leading-tight tracking-[-0.025em] text-[#f1f5f9]"
+                  className="truncate pb-0.5 text-[20px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]"
                 >
                   {workspaceHeading}
                 </h2>
                 <p
                   translate="no"
-                  className="mt-1.5 truncate font-mono text-[12px] font-normal leading-snug text-[#94a3b8]"
+                  className="mt-1 truncate font-mono text-[12px] font-normal leading-normal text-[#94a3b8]"
                 >
                   {codespace?.repository?.full_name || activeConfig.fullName}
                 </p>
@@ -1482,7 +1496,7 @@ export function App() {
                         className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fbbf24]"
                       />
                       <span className="font-mono text-[11px] font-medium text-[#f1f5f9]">
-                        {formatEllipsis(progressLabel ?? "Working…")}
+                        {progressBannerText}
                       </span>
                     </>
                   ) : isShuttingDownBanner ? (
@@ -1519,17 +1533,20 @@ export function App() {
                 type="button"
                 disabled={isPrimaryCtaBusy}
                 onClick={() => void handleLaunchOrOpen()}
-                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] disabled:opacity-70 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] ${
+                  isPrimaryCtaBusy
+                    ? "cursor-not-allowed border border-[rgba(255,255,255,0.1)] bg-[#141c2b] text-[#94a3b8]"
+                    : "bg-[#f1f5f9] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec]"
+                } ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
               >
-                {showPrimarySpinner ? (
-                  <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
-                ) : !codespace ? (
-                  <Plus aria-hidden="true" className="h-4 w-4" />
-                ) : isCodespaceRunning(codespace.state) ? (
-                  <ExternalLink aria-hidden="true" className="h-4 w-4" />
-                ) : (
-                  <Play aria-hidden="true" className="h-4 w-4 fill-current" />
-                )}
+                {!isPrimaryCtaBusy &&
+                  (!codespace ? (
+                    <Plus aria-hidden="true" className="h-4 w-4" />
+                  ) : isCodespaceRunning(codespace.state) ? (
+                    <ExternalLink aria-hidden="true" className="h-4 w-4" />
+                  ) : (
+                    <Play aria-hidden="true" className="h-4 w-4 fill-current" />
+                  ))}
                 {primaryCtaLabel}
               </button>
 
