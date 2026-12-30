@@ -1,5 +1,8 @@
 import type {
   AllowedEnvFile,
+  AuthStartLoginResponse,
+  AuthStatusResponse,
+  AuthSubmitLoginResponse,
   CheckpointPreviewResponse,
   CheckpointRecord,
   EnvConfigResponse,
@@ -58,6 +61,37 @@ export async function fetchHealth(): Promise<HealthResponse> {
 
 export async function fetchUsage(): Promise<UsageResponse> {
   return requestJson<UsageResponse>("/api/usage");
+}
+
+// ---------- Phase 1C: In-App Auth Flow ----------
+
+export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/auth/status");
+}
+
+export async function startAuthLogin(): Promise<AuthStartLoginResponse> {
+  return requestJson<AuthStartLoginResponse>("/api/auth/login/start", {
+    method: "POST",
+  });
+}
+
+export async function submitAuthCode(
+  loginId: string,
+  code: string
+): Promise<AuthSubmitLoginResponse> {
+  return requestJson<AuthSubmitLoginResponse>("/api/auth/login/submit", {
+    method: "POST",
+    body: JSON.stringify({ loginId, code }),
+  });
+}
+
+export async function cancelAuthLogin(
+  loginId?: string
+): Promise<{ ok: true; cancelled: boolean }> {
+  return requestJson<{ ok: true; cancelled: boolean }>("/api/auth/login/cancel", {
+    method: "POST",
+    body: JSON.stringify(loginId ? { loginId } : {}),
+  });
 }
 
 export async function fetchProjects(): Promise<ProjectRecord[]> {

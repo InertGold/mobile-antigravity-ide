@@ -2,6 +2,7 @@ import { websocket } from "@hono/bun";
 import { mkdirSync } from "node:fs";
 import { AcpSessionManager } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
+import { AgyAuthFlowManager } from "./cli/auth-flow.ts";
 import { loadConfig } from "./config.ts";
 import { ConfigManager } from "./config/manager.ts";
 import { EventStore } from "./db/store.ts";
@@ -22,6 +23,10 @@ const cli = new AgyCliService({
   authCacheTtlMs: config.authCacheTtlMs,
   usageCacheTtlMs: config.usageCacheTtlMs,
 });
+const authFlow = new AgyAuthFlowManager({
+  agyBin: config.agyBin,
+  authCache: cli,
+});
 const checkpoints = new ShadowCheckpointManager(config.projectsRoot, config.checkpointsDir, store);
 const git = new JailedGitService(config.projectsRoot, config.maxFileBytes);
 const processes = new ProcessManager(config.projectsRoot, config.maxRunningProcesses);
@@ -34,6 +39,7 @@ const app = createBridgeApp({
   hub,
   sessions,
   cli,
+  authFlow,
   checkpoints,
   git,
   processes,
@@ -64,6 +70,7 @@ async function shutdown(signal: string): Promise<void> {
   shuttingDown = true;
   console.log(JSON.stringify({ event: "bridge_stopping", signal }));
   hub.closeAll(1001, "Bridge shutting down");
+  await authFlow.shutdown();
   await processes.shutdown();
   await sessions.shutdown();
   store.close();

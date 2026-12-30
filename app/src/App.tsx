@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo } from "react";
-import { Code2, GitCompareArrows, MessageSquareText } from "lucide-react";
+import { Code2, GitCompareArrows, KeyRound, MessageSquareText } from "lucide-react";
 import { ChatTab } from "./components/ChatTab.tsx";
 import { CodeTab } from "./components/CodeTab.tsx";
 import { DiffsPreviewTab } from "./components/DiffsPreviewTab.tsx";
@@ -10,12 +10,15 @@ import { deriveSessionView } from "./lib/events.ts";
 import { useIdeStore } from "./store/useIdeStore.ts";
 import type { TabId } from "./types.ts";
 
-// Lazy-load Phase 1B bottom sheets so initial gzipped bundle stays well below 250 kB
+// Lazy-load secondary sheets/modals so initial gzipped bundle stays well below 250 kB
 const ProcessSheet = lazy(() =>
   import("./components/ProcessSheet.tsx").then((m) => ({ default: m.ProcessSheet }))
 );
 const ConfigSheet = lazy(() =>
   import("./components/ConfigSheet.tsx").then((m) => ({ default: m.ConfigSheet }))
+);
+const AuthModal = lazy(() =>
+  import("./components/AuthModal.tsx").then((m) => ({ default: m.AuthModal }))
 );
 
 export function App() {
@@ -26,6 +29,10 @@ export function App() {
   const refreshProcesses = useIdeStore((s) => s.refreshProcesses);
   const processSheetOpen = useIdeStore((s) => s.processSheetOpen);
   const configSheetOpen = useIdeStore((s) => s.configSheetOpen);
+  const authModalOpen = useIdeStore((s) => s.authModalOpen);
+  const setAuthModalOpen = useIdeStore((s) => s.setAuthModalOpen);
+  const bridgeReachable = useIdeStore((s) => s.bridgeReachable);
+  const authenticated = useIdeStore((s) => s.authenticated);
   const events = useIdeStore((s) => s.events);
   const fileDirty = useIdeStore((s) => s.fileDirty);
   const toast = useIdeStore((s) => s.toast);
@@ -79,6 +86,20 @@ export function App() {
   return (
     <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-canvas text-ink">
       <TopBar />
+
+      {bridgeReachable && authenticated === false && (
+        <button
+          type="button"
+          onClick={() => setAuthModalOpen(true)}
+          data-testid="auth-signin-banner"
+          className="shrink-0 w-full px-3 py-1.5 bg-warn/15 hover:bg-warn/20 border-b border-warn/35 text-warn text-[11.5px] font-medium flex items-center justify-center gap-1.5 transition-colors"
+        >
+          <KeyRound className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">
+            Antigravity not signed in — Tap to sign in on this device
+          </span>
+        </button>
+      )}
 
       <main className="flex-1 min-h-0 w-full overflow-hidden relative isolate">
         <div className={activeTab === "chat" ? "h-full w-full" : "hidden"}>
@@ -165,6 +186,11 @@ export function App() {
       {configSheetOpen && (
         <Suspense fallback={null}>
           <ConfigSheet />
+        </Suspense>
+      )}
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal />
         </Suspense>
       )}
     </div>

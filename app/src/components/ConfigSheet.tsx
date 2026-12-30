@@ -38,6 +38,8 @@ const ENV_FILES: AllowedEnvFile[] = [".env", ".env.local", ".env.example"];
 export function ConfigSheet() {
   const open = useIdeStore((s) => s.configSheetOpen);
   const setOpen = useIdeStore((s) => s.setConfigSheetOpen);
+  const setAuthModalOpen = useIdeStore((s) => s.setAuthModalOpen);
+  const authenticated = useIdeStore((s) => s.authenticated);
   const projects = useIdeStore((s) => s.projects);
   const activeProjectId = useIdeStore((s) => s.activeProjectId);
 
@@ -72,15 +74,35 @@ export function ConfigSheet() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            data-testid="config-sheet-close"
-            className="h-8 w-8 rounded-lg bg-canvas border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0"
-            aria-label="Close config sheet"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setAuthModalOpen(true);
+              }}
+              data-testid="open-auth-modal-btn"
+              className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                authenticated === false
+                  ? "bg-warn/15 border-warn/40 text-warn hover:bg-warn/25"
+                  : "bg-canvas border-line text-ink-muted hover:text-ink hover:border-line-strong"
+              }`}
+              title="Antigravity Google Sign-In"
+            >
+              <KeyRound className="w-3 h-3 shrink-0" />
+              <span>{authenticated === false ? "Sign in" : "Account"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              data-testid="config-sheet-close"
+              className="h-8 w-8 rounded-lg bg-canvas border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0"
+              aria-label="Close config sheet"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* 3-Tab Segmented Switch */}

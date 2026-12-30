@@ -19,6 +19,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgyCliService } from "../src/cli/agy-cli.ts";
+import { AgyAuthFlowManager } from "../src/cli/auth-flow.ts";
 import { ConfigManager } from "../src/config/manager.ts";
 import { EventStore } from "../src/db/store.ts";
 import { ShadowCheckpointManager } from "../src/git/checkpoints.ts";
@@ -171,6 +172,10 @@ exit 0
     usageCacheTtlMs: 50,
     commandTimeoutMs: 300,
   });
+  const authFlow = new AgyAuthFlowManager({
+    agyBin: fakeAgy,
+    authCache: cli,
+  });
   const checkpoints = new ShadowCheckpointManager(projectsRoot, checkpointsDir, store);
   const git = new JailedGitService(projectsRoot, config.maxFileBytes);
   const processes = new ProcessManager(projectsRoot, 3);
@@ -182,6 +187,7 @@ exit 0
     hub,
     sessions,
     cli,
+    authFlow,
     checkpoints,
     git,
     processes,

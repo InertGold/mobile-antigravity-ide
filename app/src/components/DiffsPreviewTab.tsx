@@ -219,7 +219,12 @@ function PreviewPane() {
   const setPreviewPort = useIdeStore((s) => s.setPreviewPort);
   const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
   const overlayOpen = useIdeStore(
-    (s) => s.gitSheetOpen || s.processSheetOpen || s.configSheetOpen || s.projectModalOpen
+    (s) =>
+      s.gitSheetOpen ||
+      s.processSheetOpen ||
+      s.configSheetOpen ||
+      s.projectModalOpen ||
+      s.authModalOpen
   );
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;

@@ -25,14 +25,26 @@ async function run(): Promise<void> {
   const testProjectName = `gate2-sec-${Date.now()}`;
   const testProjectDir = join(PROJECTS_ROOT, testProjectName);
 
-  // 1. Placeholder index HTML
+  // 1. Served SPA index HTML (app/dist/index.html)
   const indexRes = await fetch(`${BASE_URL}/`);
   const indexHtml = await indexRes.text();
-  record("GET / placeholder HTML", indexRes.status === 200 && indexHtml.includes("Antigravity Mobile IDE Bridge"), {
-    status: indexRes.status,
-    contentType: indexRes.headers.get("content-type"),
-    nosniff: indexRes.headers.get("x-content-type-options"),
-  });
+  const indexCt = indexRes.headers.get("content-type") ?? "";
+  record(
+    "GET / serves built app/dist/index.html",
+    indexRes.status === 200 &&
+      indexCt.includes("text/html") &&
+      indexRes.headers.get("x-content-type-options") === "nosniff" &&
+      indexHtml.includes("<title>Antigravity Mobile IDE</title>") &&
+      indexHtml.includes('id="root"') &&
+      indexHtml.includes("/assets/"),
+    {
+      status: indexRes.status,
+      contentType: indexCt,
+      nosniff: indexRes.headers.get("x-content-type-options"),
+      hasRoot: indexHtml.includes('id="root"'),
+      hasAssets: indexHtml.includes("/assets/"),
+    }
+  );
 
   // 2. GET /api/health & privacy check (no email)
   const healthRes = await fetch(`${BASE_URL}/api/health`);

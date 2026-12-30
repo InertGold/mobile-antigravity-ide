@@ -65,9 +65,11 @@ export class AgyCliService {
 
   private authCache: AuthCacheEntry | null = null;
   private authInFlight: Promise<boolean> | null = null;
+  private authGeneration = 0;
 
   private usageCache: UsageCacheEntry | null = null;
   private usageInFlight: Promise<UsageResponse> | null = null;
+  private usageGeneration = 0;
 
   constructor(options: AgyCliServiceOptions) {
     this.agyBin = options.agyBin;
@@ -76,42 +78,63 @@ export class AgyCliService {
     this.commandTimeoutMs = options.commandTimeoutMs ?? 25_000;
   }
 
+  invalidateAuthCache(): void {
+    this.authGeneration += 1;
+    this.authCache = null;
+    this.authInFlight = null;
+  }
+
+  invalidateUsageCache(): void {
+    this.usageGeneration += 1;
+    this.usageCache = null;
+    this.usageInFlight = null;
+  }
+
   /**
    * Returns boolean only. Discards CLI stdout/stderr so the signed-in email is never exposed.
    */
-  async isAuthenticated(): Promise<boolean> {
+  async isAuthenticated(options?: { force?: boolean }): Promise<boolean> {
     const now = Date.now();
-    if (this.authCache && now < this.authCache.expiresAt) {
+    if (!options?.force && this.authCache && now < this.authCache.expiresAt) {
       return this.authCache.authenticated;
     }
-    if (this.authInFlight) {
+    if (!options?.force && this.authInFlight) {
       return this.authInFlight;
     }
 
-    this.authInFlight = (async () => {
+    const gen = this.authGeneration;
+    let task!: Promise<boolean>;
+    task = (async () => {
       try {
         const { exitCode } = await runCommandWithTimeout(
           [this.agyBin, "login", "--status"],
           this.commandTimeoutMs
         );
         const authenticated = exitCode === 0;
-        this.authCache = {
-          authenticated,
-          expiresAt: Date.now() + this.authCacheTtlMs,
-        };
+        if (this.authGeneration === gen) {
+          this.authCache = {
+            authenticated,
+            expiresAt: Date.now() + this.authCacheTtlMs,
+          };
+        }
         return authenticated;
       } catch {
-        this.authCache = {
-          authenticated: false,
-          expiresAt: Date.now() + Math.min(this.authCacheTtlMs, 5_000),
-        };
+        if (this.authGeneration === gen) {
+          this.authCache = {
+            authenticated: false,
+            expiresAt: Date.now() + Math.min(this.authCacheTtlMs, 5_000),
+          };
+        }
         return false;
       } finally {
-        this.authInFlight = null;
+        if (this.authInFlight === task) {
+          this.authInFlight = null;
+        }
       }
     })();
 
-    return this.authInFlight;
+    this.authInFlight = task;
+    return task;
   }
 
   /**
@@ -132,7 +155,9 @@ export class AgyCliService {
       return { ...result, cached: true };
     }
 
-    this.usageInFlight = (async () => {
+    const gen = this.usageGeneration;
+    let task!: Promise<UsageResponse>;
+    task = (async () => {
       try {
         const { exitCode, stdout } = await runCommandWithTimeout(
           [this.agyBin, "usage", "--json"],
@@ -167,7 +192,9 @@ export class AgyCliService {
           },
         };
 
-        this.usageCache = { value: payload, expiresAtMs };
+        if (this.usageGeneration === gen) {
+          this.usageCache = { value: payload, expiresAtMs };
+        }
         return payload;
       } catch (err) {
         if (this.usageCache) {
@@ -182,10 +209,13 @@ export class AgyCliService {
       }
     })();
 
+    this.usageInFlight = task;
     try {
-      return await this.usageInFlight;
+      return await task;
     } finally {
-      this.usageInFlight = null;
+      if (this.usageInFlight === task) {
+        this.usageInFlight = null;
+      }
     }
   }
 }

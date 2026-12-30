@@ -4,6 +4,7 @@ import {
   FolderPlus,
   Gauge,
   GitBranch,
+  KeyRound,
   Plus,
   RefreshCw,
   Server,
@@ -23,6 +24,8 @@ export function TopBar() {
   const processes = useIdeStore((s) => s.processes);
   const setProcessSheetOpen = useIdeStore((s) => s.setProcessSheetOpen);
   const setConfigSheetOpen = useIdeStore((s) => s.setConfigSheetOpen);
+  const setAuthModalOpen = useIdeStore((s) => s.setAuthModalOpen);
+  const authenticated = useIdeStore((s) => s.authenticated);
   const usage = useIdeStore((s) => s.usage);
   const usageLoading = useIdeStore((s) => s.usageLoading);
   const refreshUsage = useIdeStore((s) => s.refreshUsage);
@@ -291,6 +294,18 @@ export function TopBar() {
                     <p className="mt-2 text-[10px] text-ink-dim">Cached from bridge (60s TTL)</p>
                   )
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuotaOpen(false);
+                    setAuthModalOpen(true);
+                  }}
+                  data-testid="quota-signin-btn"
+                  className="mt-2.5 w-full h-7 px-2 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center justify-center gap-1.5"
+                >
+                  <KeyRound className="w-3 h-3 text-accent shrink-0" />
+                  <span>{authenticated === false ? "Sign in to Antigravity" : "Account Sign-In"}</span>
+                </button>
               </div>
             )}
           </div>

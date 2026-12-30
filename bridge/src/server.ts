@@ -5,6 +5,7 @@ import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } 
 import { dirname, join, relative, sep } from "node:path";
 import { AcpSessionManager, BridgeSessionError } from "./acp/manager.ts";
 import { AgyCliService } from "./cli/agy-cli.ts";
+import { AgyAuthFlowManager, AuthFlowError } from "./cli/auth-flow.ts";
 import { redactSensitive, type BridgeConfig } from "./config.ts";
 import { ConfigManager, ConfigManagerError } from "./config/manager.ts";
 import type { EventStore } from "./db/store.ts";
@@ -19,6 +20,8 @@ import { CheckpointNotFoundError, ShadowCheckpointManager } from "./git/checkpoi
 import { GitServiceError, JailedGitService } from "./git/service.ts";
 import { ProcessManager, ProcessManagerError } from "./runtime/process-manager.ts";
 import {
+  AuthLoginCancelRequestSchema,
+  AuthLoginSubmitRequestSchema,
   BRIDGE_VERSION,
   CreateFileRequestSchema,
   CreateProjectRequestSchema,
@@ -53,6 +56,7 @@ export interface BridgeAppDeps {
   hub: WsHub;
   sessions: AcpSessionManager;
   cli: AgyCliService;
+  authFlow: AgyAuthFlowManager;
   checkpoints: ShadowCheckpointManager;
   git: JailedGitService;
   processes: ProcessManager;
@@ -164,12 +168,18 @@ async function syncProjectsFromDisk(config: BridgeConfig, store: EventStore) {
 }
 
 export function createBridgeApp(deps: BridgeAppDeps): Hono {
-  const { config, store, hub, sessions, cli, checkpoints, git, processes, configManager } = deps;
+  const { config, store, hub, sessions, cli, authFlow, checkpoints, git, processes, configManager } = deps;
   const app = new Hono();
 
   app.onError((err, c) => {
     if (err instanceof PathJailError) {
       return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof AuthFlowError) {
+      return c.json(
+        { status: "error", error: err.message, code: err.code },
+        err.status as 400 | 404 | 409 | 502 | 504
+      );
     }
     if (err instanceof ProcessManagerError) {
       return c.json(
@@ -268,6 +278,40 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
       const msg = redactSensitive(err instanceof Error ? err.message : "Failed to fetch usage");
       return c.json({ error: msg }, 502);
     }
+  });
+
+  // ---------- In-App Headless `agy login --no-browser` API ----------
+
+  app.get("/api/auth/status", async (c) => {
+    const status = await authFlow.getStatus();
+    return c.json(status);
+  });
+
+  app.post("/api/auth/login/start", async (c) => {
+    const started = await authFlow.startLogin();
+    return c.json(started);
+  });
+
+  app.post("/api/auth/login/submit", async (c) => {
+    // NEVER log rawBody, authorization code, or callback URL
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = AuthLoginSubmitRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { status: "error", error: parsed.error.issues.map((i) => i.message).join("; ") },
+        400
+      );
+    }
+    const result = await authFlow.submitCode(parsed.data.loginId, parsed.data.code);
+    return c.json(result);
+  });
+
+  app.post("/api/auth/login/cancel", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = AuthLoginCancelRequestSchema.safeParse(rawBody ?? {});
+    const loginId = parsed.success ? parsed.data.loginId : undefined;
+    const result = await authFlow.cancelLogin(loginId);
+    return c.json(result);
   });
 
   app.get("/api/projects", async (c) => {

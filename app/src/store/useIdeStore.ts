@@ -65,6 +65,10 @@ interface IdeState {
   projects: ProjectRecord[];
   activeProjectId: string | null;
   bridgeReachable: boolean;
+  authenticated: boolean | null;
+  authModalOpen: boolean;
+  setAuthModalOpen: (open: boolean) => void;
+  refreshHealthAndUsage: () => Promise<void>;
   usage: UsageResponse | null;
   usageLoading: boolean;
   usageError: string | null;
@@ -366,6 +370,23 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   projects: [],
   activeProjectId: null,
   bridgeReachable: false,
+  authenticated: null,
+  authModalOpen: false,
+  setAuthModalOpen: (authModalOpen) => set({ authModalOpen }),
+  refreshHealthAndUsage: async () => {
+    try {
+      const health = await fetchHealth();
+      set({
+        bridgeReachable: Boolean(health.ok),
+        authenticated: Boolean(health.authenticated),
+      });
+      if (health.ok) {
+        void get().refreshUsage();
+      }
+    } catch {
+      // Keep prior state on transient failure
+    }
+  },
   usage: null,
   usageLoading: false,
   usageError: null,
@@ -461,13 +482,16 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   bootstrap: async () => {
     let healthy = false;
+    let authenticated: boolean | null = null;
     try {
       const health = await fetchHealth();
       healthy = Boolean(health.ok);
+      authenticated = Boolean(health.authenticated);
     } catch {
       healthy = false;
+      authenticated = null;
     }
-    set({ bridgeReachable: healthy, wsState: healthy ? "ready" : "offline" });
+    set({ bridgeReachable: healthy, authenticated, wsState: healthy ? "ready" : "offline" });
 
     if (healthy) {
       void get().refreshUsage();

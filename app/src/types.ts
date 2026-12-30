@@ -366,3 +366,29 @@ export interface McpConfigResponse {
   exists: boolean;
   config: McpConfig;
 }
+
+// ---------- Phase 1C: In-App Headless `agy login --no-browser` ----------
+
+export type AuthFlowState = "starting" | "awaiting_code" | "submitting";
+
+export interface AuthPendingLoginInfo {
+  loginId: string;
+  authUrl: string;
+  state: AuthFlowState;
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  pendingLogin: AuthPendingLoginInfo | null;
+}
+
+export interface AuthStartLoginResponse {
+  loginId: string;
+  authUrl: string;
+}
+
+export type AuthSubmitLoginResponse =
+  | { status: "authenticated" }
+  | { status: "verification_required"; verificationUrl: string | null; message: string }
+  | { status: "error"; message: string };

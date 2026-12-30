@@ -247,6 +247,36 @@ export interface UsageResponse {
   };
 }
 
+// ---------- Phase 1C: In-App Headless `agy login --no-browser` ----------
+
+export type AuthFlowState = "starting" | "awaiting_code" | "submitting";
+
+export interface AuthPendingLoginInfo {
+  loginId: string;
+  authUrl: string;
+  state: AuthFlowState;
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  pendingLogin: AuthPendingLoginInfo | null;
+}
+
+export const AuthLoginSubmitRequestSchema = z.object({
+  loginId: z.string().trim().min(1, "loginId is required.").max(128),
+  code: z.string().trim().min(1, "Authorization code is required.").max(4096),
+});
+
+export const AuthLoginCancelRequestSchema = z.object({
+  loginId: z.string().trim().min(1).max(128).optional(),
+});
+
+export type AuthSubmitResponse =
+  | { status: "authenticated" }
+  | { status: "verification_required"; verificationUrl: string | null; message: string }
+  | { status: "error"; message: string };
+
 // ---------- Phase 1B: Dev Server & Process Manager ----------
 
 export type ManagedProcessStatus = "running" | "stopped" | "exited" | "failed";
