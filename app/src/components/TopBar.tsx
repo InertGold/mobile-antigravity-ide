@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -39,7 +39,6 @@ export function TopBar() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [quotaOpen, setQuotaOpen] = useState(false);
-  const quotaRef = useRef<HTMLDivElement | null>(null);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
   const quota = parseQuotaFromUsage(usage);
@@ -49,24 +48,16 @@ export function TopBar() {
   );
 
   useEffect(() => {
-    const onOutside = (ev: MouseEvent) => {
-      if (quotaRef.current && !quotaRef.current.contains(ev.target as Node)) {
-        setQuotaOpen(false);
-      }
-    };
+    if (!menuOpen && !quotaOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setMenuOpen(false);
         setQuotaOpen(false);
       }
     };
-    document.addEventListener("mousedown", onOutside);
     document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onOutside);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, []);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen, quotaOpen]);
 
   const wsBadge =
     wsState === "connected"
@@ -342,74 +333,118 @@ export function TopBar() {
           </button>
 
           {/* Quota pill */}
-          <div className="relative" ref={quotaRef}>
-            <button
-              type="button"
-              onClick={() => {
-                setQuotaOpen((v) => !v);
-                setMenuOpen(false);
-              }}
-              data-testid="quota-pill"
-              className={`h-7 px-1.5 rounded-full bg-elevated border flex items-center gap-0.5 text-[10px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap ${
-                usage?.stale ? "border-warn/40" : "border-line"
-              }`}
-              title={
-                usage?.stale
-                  ? "Remaining quota (5h / weekly) — stale cached snapshot"
-                  : "Remaining quota (5h / weekly)"
-              }
-            >
-              <Gauge className={`w-3 h-3 shrink-0 mr-0.5 ${usage?.stale ? "text-warn" : "text-accent"}`} />
-              <span className="tabular-nums text-ink">
-                {quota.fiveHourPct !== null ? `${quota.fiveHourPct}` : "—"}
-              </span>
-              <span className="text-ink-dim">/</span>
-              <span className="tabular-nums">
-                {quota.weeklyPct !== null ? `${quota.weeklyPct}` : "—"}
-              </span>
-            </button>
+          <button
+            type="button"
+            onClick={() => {
+              setQuotaOpen(true);
+              setMenuOpen(false);
+            }}
+            data-testid="quota-pill"
+            aria-haspopup="dialog"
+            aria-expanded={quotaOpen}
+            className={`h-7 px-1.5 rounded-full bg-elevated border flex items-center gap-0.5 text-[10px] font-medium text-ink-muted hover:text-ink transition-colors whitespace-nowrap ${
+              usage?.stale ? "border-warn/40" : "border-line"
+            }`}
+            title={
+              usage?.stale
+                ? "Remaining quota (5h / weekly) — stale cached snapshot"
+                : "Remaining quota (5h / weekly)"
+            }
+          >
+            <Gauge className={`w-3 h-3 shrink-0 mr-0.5 ${usage?.stale ? "text-warn" : "text-accent"}`} />
+            <span className="tabular-nums text-ink">
+              {quota.fiveHourPct !== null ? `${quota.fiveHourPct}` : "—"}
+            </span>
+            <span className="text-ink-dim">/</span>
+            <span className="tabular-nums">
+              {quota.weeklyPct !== null ? `${quota.weeklyPct}` : "—"}
+            </span>
+          </button>
 
-            {quotaOpen && (
-              <div className="absolute right-0 top-8 w-56 rounded-xl bg-elevated border border-line-strong shadow-2xl p-3 z-50">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11.5px] font-semibold text-ink">Gemini Quota</span>
-                  <button
-                    type="button"
-                    onClick={() => void refreshUsage()}
-                    className="p-1 rounded hover:bg-hover text-ink-muted hover:text-ink"
-                    aria-label="Refresh quota"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${usageLoading ? "animate-spin" : ""}`} />
-                  </button>
-                </div>
-                <div className="space-y-2 text-[11.5px]">
-                  <QuotaRow label="5-hour remaining" pct={quota.fiveHourPct} />
-                  <QuotaRow label="Weekly remaining" pct={quota.weeklyPct} />
-                </div>
-                {usage?.stale ? (
-                  <p className="mt-2 text-[10px] text-warn">
-                    Showing cached snapshot (refresh timed out or failed).
-                  </p>
-                ) : (
-                  usage?.cached && (
-                    <p className="mt-2 text-[10px] text-ink-dim">Cached from bridge (60s TTL)</p>
-                  )
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuotaOpen(false);
-                    setAuthModalOpen(true);
-                  }}
-                  data-testid="quota-signin-btn"
-                  className="mt-2.5 w-full h-7 px-2 rounded-lg bg-canvas border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center justify-center gap-1.5"
+          {quotaOpen &&
+            createPortal(
+              <div
+                className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Gemini quota"
+                data-testid="quota-bottom-sheet"
+                onClick={() => setQuotaOpen(false)}
+              >
+                <div
+                  className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-[#0b101b] border border-[#233046] shadow-2xl overflow-hidden max-h-[78dvh] flex flex-col pb-safe"
+                  onClick={(ev) => ev.stopPropagation()}
                 >
-                  <KeyRound className="w-3 h-3 text-accent shrink-0" />
-                  <span>{authenticated === false ? "Sign in to Antigravity" : "Account Sign-In"}</span>
-                </button>
-              </div>
+                  <div className="flex justify-center pt-2.5 pb-1 shrink-0 sm:hidden">
+                    <span className="w-9 h-1 rounded-full bg-[#2a3952]" />
+                  </div>
+
+                  <div className="px-4 py-3 border-b border-[#1d283b] flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Gauge className={`w-4 h-4 shrink-0 ${usage?.stale ? "text-warn" : "text-accent"}`} />
+                      <h2 className="text-[15px] font-semibold text-[#eef2f8] truncate">
+                        Gemini Quota
+                      </h2>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void refreshUsage()}
+                        className="h-9 w-9 rounded-lg flex items-center justify-center text-[#98a8c0] hover:text-[#eef2f8] hover:bg-[#182233]"
+                        aria-label="Refresh quota"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${usageLoading ? "animate-spin" : ""}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuotaOpen(false)}
+                        className="h-9 w-9 rounded-lg flex items-center justify-center text-[#98a8c0] hover:text-[#eef2f8] hover:bg-[#182233]"
+                        aria-label="Close quota sheet"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-4 space-y-3 overflow-y-auto flex-1 min-h-0">
+                    <div className="rounded-xl bg-[#121926] border border-[#233046] p-3.5 space-y-3 text-[12.5px]">
+                      <QuotaRow label="5-hour remaining" pct={quota.fiveHourPct} />
+                      <QuotaRow label="Weekly remaining" pct={quota.weeklyPct} />
+                    </div>
+
+                    {usage?.stale ? (
+                      <p className="text-[11.5px] text-warn m-0">
+                        Showing cached snapshot (refresh timed out or failed).
+                      </p>
+                    ) : (
+                      usage?.cached && (
+                        <p className="text-[11.5px] text-[#6c7d97] m-0">
+                          Cached from bridge (60s TTL)
+                        </p>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuotaOpen(false);
+                        setAuthModalOpen(true);
+                      }}
+                      data-testid="quota-signin-btn"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#121926] border border-[#2a3952] hover:border-accent/50 text-[13px] font-medium text-[#eef2f8] flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <KeyRound className="w-4 h-4 text-accent shrink-0" />
+                      <span>
+                        {authenticated === false
+                          ? "Sign in to Antigravity"
+                          : "Account Sign-In"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>,
+              document.body
             )}
-          </div>
 
           {/* WebSocket status pill */}
           <span

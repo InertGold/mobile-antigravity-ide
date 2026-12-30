@@ -6,19 +6,19 @@ import { EditorView, lineNumbers } from "@codemirror/view";
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
-  ChevronUp,
   Code2,
   Copy,
   ExternalLink,
   GitCompareArrows,
   Globe,
-  Info,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   RotateCcw,
   Send,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   clearPreviewErrors,
@@ -572,11 +572,44 @@ function PreviewPane() {
   const [activeUrl, setActiveUrl] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
   const [probedPorts, setProbedPorts] = useState<number[]>([]);
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [logsPanelOpen, setLogsPanelOpen] = useState(false);
+  const [inceptionDetected, setInceptionDetected] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const inceptionTimerRef = useRef<number | null>(null);
 
   // Runtime browser error capture state
   const [browserErrors, setBrowserErrors] = useState<PreviewErrorRecord[]>([]);
-  const [errorsExpanded, setErrorsExpanded] = useState<boolean>(false);
-  const [userCollapsedErrors, setUserCollapsedErrors] = useState<boolean>(false);
+
+  const checkIframeForIdeInception = useCallback(() => {
+    if (!activeUrl.startsWith("/preview/")) return;
+    const frame = iframeRef.current;
+    if (!frame) return;
+    try {
+      const doc = frame.contentDocument;
+      if (!doc) return;
+      const titleLower = (doc.title || "").trim().toLowerCase();
+      const hasIdeMarker = Boolean(
+        doc.querySelector(
+          '[data-testid="tab-chat"], [data-testid="project-selector"], [data-testid="ws-status-pill"]'
+        )
+      );
+      if (hasIdeMarker || titleLower === "antigravity mobile ide") {
+        setInceptionDetected(true);
+      }
+    } catch {
+      // Cross-origin external preview URL: ignore safely
+    }
+  }, [activeUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (inceptionTimerRef.current !== null) {
+        window.clearTimeout(inceptionTimerRef.current);
+        inceptionTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadProbedPorts = useCallback(async () => {
     try {
@@ -605,16 +638,10 @@ function PreviewPane() {
     try {
       const res = await fetchPreviewErrors(activeProject.name);
       setBrowserErrors(res.errors);
-      if (res.errors.length > 0 && !userCollapsedErrors) {
-        setErrorsExpanded(true);
-      }
-      if (res.errors.length === 0) {
-        setUserCollapsedErrors(false);
-      }
     } catch {
       // Ignore transient polling failures
     }
-  }, [activeProject, userCollapsedErrors]);
+  }, [activeProject]);
 
   useEffect(() => {
     void loadBrowserErrors();
@@ -631,8 +658,6 @@ function PreviewPane() {
     try {
       await clearPreviewErrors(activeProject.name);
       setBrowserErrors([]);
-      setErrorsExpanded(false);
-      setUserCollapsedErrors(false);
       showToast("ok", "Cleared captured browser errors");
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "Failed to clear errors");
@@ -712,6 +737,7 @@ function PreviewPane() {
     const cleaned = port.trim().replace(/^:/, "");
     if (!/^\d{2,5}$/.test(cleaned)) return;
     const target = buildPreviewUrlForPort(cleaned);
+    setInceptionDetected(false);
     setPreviewPort(cleaned);
     setUrlInput(target);
     setActiveUrl(target);
@@ -721,6 +747,7 @@ function PreviewPane() {
   useEffect(() => {
     if (previewPort && /^\d{2,5}$/.test(previewPort)) {
       const target = buildPreviewUrlForPort(previewPort);
+      setInceptionDetected(false);
       setUrlInput(target);
       setActiveUrl(target);
       setReloadNonce((n) => n + 1);
@@ -730,178 +757,230 @@ function PreviewPane() {
   const applyUrl = () => {
     const resolved = resolvePreviewInput(urlInput);
     if (!resolved) return;
+    setInceptionDetected(false);
     setPreviewPort(resolved.port);
     setUrlInput(resolved.targetUrl);
     setActiveUrl(resolved.targetUrl);
     setReloadNonce((n) => n + 1);
   };
 
-  const openLogsForCurrent = () => {
+  const openServerLogs = () => {
     const match = runningDetectedPorts.find(
       (d) => previewPort && String(d.port) === previewPort
     ) ?? runningDetectedPorts.find((d) => d.processId !== null);
     setProcessSheetOpen(true, match?.processId ?? null);
   };
 
+  const triggerReload = () => {
+    setInceptionDetected(false);
+    void loadProbedPorts();
+    setReloadNonce((n) => n + 1);
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
-      {/* URL & Port Controls */}
-      <div className="shrink-0 p-2.5 bg-surface border-b border-line space-y-2">
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            inputMode="url"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") applyUrl();
-            }}
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            data-testid="preview-url-input"
-            placeholder="Port (e.g. 5173), localhost URL, or https://..."
-            className="flex-1 h-8 px-2.5 rounded-lg bg-canvas border border-line focus:border-accent focus:outline-none text-[12px] font-mono text-ink placeholder:text-ink-dim"
-          />
-          <button
-            type="button"
-            onClick={applyUrl}
-            data-testid="preview-go-btn"
-            className="h-8 px-2.5 rounded-lg bg-accent-dim text-white text-[11.5px] font-medium hover:bg-accent shrink-0"
-          >
-            Go
-          </button>
-          <button
-            type="button"
-            disabled={!activeUrl}
-            onClick={() => {
-              void loadProbedPorts();
-              setReloadNonce((n) => n + 1);
-            }}
-            className="h-8 w-8 rounded-lg bg-elevated border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0 disabled:opacity-40"
-            aria-label="Reload preview"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Detected + Preset Port Chips */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar" data-testid="preview-port-chips">
-          {runningDetectedPorts.map((item) => {
-            const selected = previewPort === String(item.port);
-            return (
-              <button
-                key={`${item.processId ?? "probed"}:${item.port}`}
-                type="button"
-                data-testid={`preview-detected-port-${item.port}`}
-                onClick={() => loadPort(String(item.port))}
-                className={`h-6 px-2 rounded-full border text-[11px] font-mono flex items-center gap-1 shrink-0 transition-colors ${
-                  selected
-                    ? "bg-ok/20 border-ok/50 text-ok"
-                    : "bg-ok/10 border-ok/30 text-ok hover:bg-ok/20"
-                }`}
-                title={`${item.label} (detected live port)`}
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-ok shrink-0 animate-pulse" />
-                :{item.port}
-              </button>
-            );
-          })}
-          {PRESET_PORTS.filter((p) => !activePortsSet.has(p)).map((port) => (
+      {/* Compact URL, Chips & Actions Toolbar (hidden when expanded) */}
+      {!isExpanded && (
+        <div className="shrink-0 px-2 py-1.5 bg-surface border-b border-line space-y-1.5">
+          {/* Row 1: URL Bar */}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              inputMode="url"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") applyUrl();
+              }}
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-testid="preview-url-input"
+              placeholder="Port (5173), localhost URL, or https://..."
+              className="flex-1 h-8 px-2.5 rounded-lg bg-canvas border border-line focus:border-accent focus:outline-none text-[12px] font-mono text-ink placeholder:text-ink-dim"
+            />
             <button
-              key={port}
               type="button"
-              onClick={() => loadPort(port)}
-              className="h-6 px-2.5 rounded-full bg-elevated border border-line hover:border-line-strong text-[11px] font-mono text-ink-muted hover:text-ink shrink-0"
+              onClick={applyUrl}
+              data-testid="preview-go-btn"
+              className="h-8 px-2.5 rounded-lg bg-accent-dim text-white text-[11.5px] font-medium hover:bg-accent shrink-0"
             >
-              :{port}
+              Go
             </button>
-          ))}
-        </div>
-
-        {/* Quick Actions */}
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={openLogsForCurrent}
-            data-testid="preview-open-logs-btn"
-            className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-line-strong text-[11px] font-medium text-ink-muted hover:text-ink flex items-center gap-1.5 shrink-0"
-          >
-            <Terminal className="w-3.5 h-3.5 text-warn shrink-0" />
-            Logs / Send Errors
-          </button>
-
-          {activeUrl ? (
-            <a
-              href={activeUrl}
-              target="_blank"
-              rel="noreferrer"
-              data-testid="preview-new-tab-btn"
-              className="h-7 px-2.5 rounded-lg bg-elevated border border-line hover:border-accent/50 text-[11px] font-medium text-accent flex items-center gap-1.5 shrink-0"
+            <button
+              type="button"
+              disabled={!activeUrl}
+              onClick={triggerReload}
+              className="h-8 w-8 rounded-lg bg-elevated border border-line text-ink-muted hover:text-ink flex items-center justify-center shrink-0 disabled:opacity-40"
+              aria-label="Reload preview"
             >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              Open in New Tab
-            </a>
-          ) : (
-            <span className="text-[10.5px] text-ink-dim truncate">
-              Same-origin preview proxy via :8787
-            </span>
-          )}
-        </div>
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
-        {/* Browser Runtime Errors Bar */}
-        {activeProject && (
-          <div
-            data-testid="preview-errors-panel"
-            className={`rounded-xl border overflow-hidden ${
-              browserErrors.length > 0
-                ? "bg-err/10 border-err/35"
-                : "bg-canvas border-line"
-            }`}
-          >
-            <div className="px-2.5 py-1.5 flex items-center justify-between gap-1.5">
+          {/* Row 2: Port Chips + Logs + New Tab + Expand combined into one compact row */}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div
+              className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 min-w-0"
+              data-testid="preview-port-chips"
+            >
+              {runningDetectedPorts.map((item) => {
+                const selected = previewPort === String(item.port);
+                return (
+                  <button
+                    key={`${item.processId ?? "probed"}:${item.port}`}
+                    type="button"
+                    data-testid={`preview-detected-port-${item.port}`}
+                    onClick={() => loadPort(String(item.port))}
+                    className={`h-7 px-2 rounded-full border text-[11px] font-mono flex items-center gap-1 shrink-0 transition-colors ${
+                      selected
+                        ? "bg-ok/20 border-ok/50 text-ok"
+                        : "bg-ok/10 border-ok/30 text-ok hover:bg-ok/20"
+                    }`}
+                    title={`${item.label} (detected live port)`}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-ok shrink-0 animate-pulse" />
+                    :{item.port}
+                  </button>
+                );
+              })}
+              {PRESET_PORTS.filter((p) => !activePortsSet.has(p)).map((port) => {
+                const selected = previewPort === port;
+                return (
+                  <button
+                    key={port}
+                    type="button"
+                    onClick={() => loadPort(port)}
+                    className={`h-7 px-2 rounded-full border text-[11px] font-mono shrink-0 transition-colors ${
+                      selected
+                        ? "bg-accent/20 border-accent/50 text-accent"
+                        : "bg-elevated border-line hover:border-line-strong text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    :{port}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                data-testid="preview-errors-toggle"
-                onClick={() => {
-                  setErrorsExpanded((v) => {
-                    const next = !v;
-                    setUserCollapsedErrors(!next);
-                    return next;
-                  });
-                }}
-                className={`flex items-center gap-1.5 text-[11px] font-semibold min-w-0 ${
-                  browserErrors.length > 0 ? "text-err" : "text-ink-muted"
+                onClick={() => setLogsPanelOpen((v) => !v)}
+                data-testid="preview-open-logs-btn"
+                aria-expanded={logsPanelOpen}
+                className={`h-7 px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                  logsPanelOpen || browserErrors.length > 0
+                    ? browserErrors.length > 0
+                      ? "bg-err/15 border-err/40 text-err"
+                      : "bg-accent/15 border-accent/40 text-accent"
+                    : "bg-elevated border-line hover:border-line-strong text-ink-muted hover:text-ink"
                 }`}
+                title="Logs & Browser Errors"
               >
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">
-                  Browser Errors ({browserErrors.length})
-                </span>
-                {errorsExpanded ? (
-                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                <Terminal className="w-3.5 h-3.5 shrink-0" />
+                <span>Logs</span>
+                {browserErrors.length > 0 && (
+                  <span
+                    data-testid="preview-logs-error-badge"
+                    className="min-w-[16px] h-4 px-1 rounded-full bg-err text-white text-[9.5px] font-bold flex items-center justify-center tabular-nums leading-none"
+                  >
+                    {browserErrors.length}
+                  </span>
                 )}
               </button>
 
+              {activeUrl && (
+                <a
+                  href={activeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-testid="preview-new-tab-btn"
+                  aria-label="Open in new tab"
+                  title="Open in New Tab"
+                  className="h-7 w-7 rounded-lg bg-elevated border border-line hover:border-accent/50 text-accent flex items-center justify-center shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                </a>
+              )}
+
               <button
                 type="button"
-                onClick={() => void handleCopyErrorScriptTag()}
-                data-testid="copy-error-script-btn"
-                className="h-6 px-2 rounded-md bg-elevated border border-line hover:border-accent/40 text-[10.5px] font-medium text-accent flex items-center gap-1 shrink-0 whitespace-nowrap"
+                disabled={!activeUrl}
+                onClick={() => {
+                  setLogsPanelOpen(false);
+                  setIsExpanded(true);
+                }}
+                data-testid="preview-expand-btn"
+                aria-label="Expand preview"
+                title="Expand preview"
+                className="h-7 w-7 rounded-lg bg-elevated border border-line hover:border-line-strong text-ink-muted hover:text-ink flex items-center justify-center shrink-0 disabled:opacity-40"
               >
-                <Copy className="w-3 h-3 shrink-0" />
-                Copy Script Tag
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
               </button>
             </div>
+          </div>
 
-            {errorsExpanded && (
-              <div className="border-t border-line/70 px-2.5 py-2 space-y-2 bg-canvas/80">
+          {/* Logs / Browser Errors drawer — hidden until user taps Logs */}
+          {logsPanelOpen && (
+            <div
+              data-testid="preview-errors-panel"
+              className="rounded-xl border border-line bg-canvas overflow-hidden"
+            >
+              <div className="px-2.5 py-2 flex items-center justify-between gap-1.5 border-b border-line/70">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <AlertTriangle
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      browserErrors.length > 0 ? "text-err" : "text-ink-muted"
+                    }`}
+                  />
+                  <span
+                    className={`text-[11px] font-semibold truncate ${
+                      browserErrors.length > 0 ? "text-err" : "text-ink"
+                    }`}
+                  >
+                    Browser Errors ({browserErrors.length})
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={openServerLogs}
+                    data-testid="preview-server-logs-btn"
+                    className="h-6 px-2 rounded-md bg-elevated border border-line hover:border-line-strong text-[10.5px] font-medium text-ink-muted hover:text-ink flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Terminal className="w-3 h-3 text-warn shrink-0" />
+                    Server Logs
+                  </button>
+                  {activeProject && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyErrorScriptTag()}
+                      data-testid="copy-error-script-btn"
+                      className="h-6 px-2 rounded-md bg-elevated border border-line hover:border-accent/40 text-[10.5px] font-medium text-accent flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Copy className="w-3 h-3 shrink-0" />
+                      Script
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setLogsPanelOpen(false)}
+                    aria-label="Close logs panel"
+                    className="h-6 w-6 rounded-md text-ink-dim hover:text-ink hover:bg-hover flex items-center justify-center"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-2.5 py-2 space-y-2 bg-canvas/80">
                 {browserErrors.length === 0 ? (
-                  <p className="text-[11px] text-ink-dim leading-snug">
-                    No client-side errors captured yet. Paste the copied{" "}
-                    <code className="font-mono text-ink-muted">&lt;script&gt;</code> tag into your app&apos;s HTML to capture runtime errors, rejections, and failed fetches.
+                  <p className="text-[11px] text-ink-dim leading-snug m-0">
+                    No client-side errors captured yet. Tap <strong className="text-ink-muted">Script</strong> to copy the optional{" "}
+                    <code className="font-mono text-ink-muted">&lt;script&gt;</code> tag into your app&apos;s HTML, or open{" "}
+                    <strong className="text-ink-muted">Server Logs</strong> for terminal output.
                   </p>
                 ) : (
                   <>
@@ -958,31 +1037,91 @@ function PreviewPane() {
                   </>
                 )}
               </div>
-            )}
-          </div>
-        )}
-
-        {!activeUrl && runningDetectedPorts.length === 0 && (
-          <div className="flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated/70 border border-line text-[10.5px] text-ink-muted leading-snug">
-            <Info className="w-3.5 h-3.5 text-accent shrink-0 mt-0.5" />
-            <span>
-              Dev servers on local ports auto-proxy through <strong className="text-ink">/preview/&lt;port&gt;/</strong>. No extra port forwarding needed.
-            </span>
-          </div>
-        )}
-      </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Sandboxed Preview Frame (unmounted while modal sheets are open so native OOPIF error surfaces never bleed over overlays) */}
       <div className="flex-1 min-h-0 bg-canvas relative">
+        {isExpanded && activeUrl && (
+          <div
+            data-testid="preview-expanded-bar"
+            className="absolute top-2 right-2 z-20 flex items-center gap-1 p-1 rounded-full bg-[#0b101b]/90 border border-[#2a3952] backdrop-blur-sm shadow-lg"
+          >
+            <button
+              type="button"
+              onClick={triggerReload}
+              aria-label="Reload preview"
+              className="h-7 w-7 rounded-full text-ink-muted hover:text-ink hover:bg-hover flex items-center justify-center"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+            <a
+              href={activeUrl}
+              target="_blank"
+              rel="noreferrer"
+              aria-label="Open in new tab"
+              className="h-7 w-7 rounded-full text-accent hover:bg-hover flex items-center justify-center"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+            <button
+              type="button"
+              onClick={() => setIsExpanded(false)}
+              data-testid="preview-collapse-btn"
+              aria-label="Exit fullscreen preview"
+              className="h-7 px-2 rounded-full bg-elevated border border-line text-[11px] font-medium text-ink flex items-center gap-1"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              Exit
+            </button>
+          </div>
+        )}
+
         {activeUrl ? (
           overlayOpen ? (
             <div className="w-full h-full bg-canvas" />
+          ) : inceptionDetected ? (
+            <div
+              data-testid="preview-inception-guard"
+              className="h-full w-full bg-[#0b101b] flex flex-col items-center justify-center text-center px-6"
+            >
+              <div className="w-full max-w-sm rounded-2xl bg-[#121926] border border-[#233046] p-5 space-y-3">
+                <AlertTriangle className="w-7 h-7 text-warn mx-auto" />
+                <p className="text-[14px] font-semibold text-[#eef2f8] m-0">
+                  Preview proxy not active on bridge
+                </p>
+                <p className="text-[12.5px] text-[#98a8c0] leading-relaxed m-0">
+                  Preview proxy not active on bridge — restart bridge to enable{" "}
+                  <code className="font-mono text-[#c7d6ec]">/preview/:port</code>
+                </p>
+                <button
+                  type="button"
+                  onClick={triggerReload}
+                  className="h-9 px-4 rounded-xl bg-accent-dim hover:bg-accent text-white text-[12.5px] font-semibold"
+                >
+                  Retry Preview
+                </button>
+              </div>
+            </div>
           ) : (
             <iframe
+              ref={iframeRef}
               key={`${activeUrl}:${reloadNonce}`}
               src={activeUrl}
               title="Live Preview"
               sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              onLoad={() => {
+                checkIframeForIdeInception();
+                if (inceptionTimerRef.current !== null) {
+                  window.clearTimeout(inceptionTimerRef.current);
+                }
+                inceptionTimerRef.current = window.setTimeout(
+                  checkIframeForIdeInception,
+                  250
+                );
+              }}
               className="w-full h-full border-0 bg-white"
             />
           )

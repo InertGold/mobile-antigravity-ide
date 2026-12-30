@@ -1775,19 +1775,40 @@ export function createBridgeApp(deps: BridgeAppDeps): Hono {
   });
 
   // ---------- Static Assets / Placeholder Fallback ----------
-
+  // Belt-and-suspenders guard: /api/* and /preview/* must never fall through to SPA index.html.
   const indexHtmlPath = join(config.appDistDir, "index.html");
   const hasBuiltApp = existsSync(indexHtmlPath);
 
+  const rejectReservedPath = (path: string) => {
+    if (path === "/api" || path.startsWith("/api/")) {
+      return { status: 404 as const, error: "API route not found." };
+    }
+    if (path === "/preview" || path.startsWith("/preview/")) {
+      return { status: 400 as const, error: "Preview proxy route did not match a valid port." };
+    }
+    return null;
+  };
+
   if (hasBuiltApp) {
     const relativeDist = relative(process.cwd(), config.appDistDir) || ".";
+    app.get("/*", async (c, next) => {
+      const blocked = rejectReservedPath(c.req.path);
+      if (blocked) return c.json({ error: blocked.error }, blocked.status);
+      await next();
+    });
     app.get("/*", serveStatic({ root: relativeDist }));
     app.get("/*", async (c) => {
+      const blocked = rejectReservedPath(c.req.path);
+      if (blocked) return c.json({ error: blocked.error }, blocked.status);
       const html = await readFile(indexHtmlPath, "utf8");
       return c.html(html);
     });
   } else {
-    app.get("/*", (c) => c.html(renderPlaceholderHtml(config)));
+    app.get("/*", (c) => {
+      const blocked = rejectReservedPath(c.req.path);
+      if (blocked) return c.json({ error: blocked.error }, blocked.status);
+      return c.html(renderPlaceholderHtml(config));
+    });
   }
 
   return app;

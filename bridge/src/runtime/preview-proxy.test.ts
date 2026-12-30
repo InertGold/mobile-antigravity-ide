@@ -357,6 +357,16 @@ describe("same-origin preview proxy integration", () => {
 
     const badPort = await fetch(`http://127.0.0.1:${bridgePort}/preview/notaport/`);
     expect(badPort.status).toBe(400);
+
+    // /preview, /preview/, and /api/unknown must NEVER fall through to IDE index.html
+    for (const path of ["/preview", "/preview/"]) {
+      const res = await fetch(`http://127.0.0.1:${bridgePort}${path}`);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("content-type")).toContain("application/json");
+    }
+    const unknownApi = await fetch(`http://127.0.0.1:${bridgePort}/api/does-not-exist`);
+    expect(unknownApi.status).toBe(404);
+    expect(unknownApi.headers.get("content-type")).toContain("application/json");
   });
 
   test("returns friendly dark 502 HTML page for closed port", async () => {
