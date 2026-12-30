@@ -474,4 +474,56 @@ describe("ACP permission replay, cancel cleanup, and daemon enrichment", () => {
     expect(replay.pendingPermissions).toEqual([]);
     c.ws.close();
   });
+
+  test("generates globally unique UUID-based permission requestIds (never resets to _1)", async () => {
+    const sessRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId }),
+    });
+    const { session } = (await sessRes.json()) as { session: { id: string } };
+    const seenIds = new Set<string>();
+
+    const c = await openWs(`${wsBase}/ws?sessionId=${session.id}&last_event_id=0`);
+    await c.waitFor((f) => f.kind === "replay_complete", "replay_complete");
+
+    for (let i = 0; i < 2; i++) {
+      c.ws.send(JSON.stringify({ type: "prompt", text: `turn ${i}` }));
+      const perm = await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "session/request_permission" &&
+          !seenIds.has((f.payload as PermissionRequestPayload).requestId),
+        `perm ${i}`
+      );
+      const reqId = ((perm as { payload: PermissionRequestPayload }).payload).requestId;
+      expect(reqId).toMatch(/^perm_[0-9a-f-]{8}_[0-9a-f-]{12}$/);
+      expect(seenIds.has(reqId)).toBe(false);
+      seenIds.add(reqId);
+
+      c.ws.send(
+        JSON.stringify({
+          type: "permission_response",
+          requestId: reqId,
+          optionId: "opt_reject_once",
+        })
+      );
+      await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "permission_resolved" &&
+          (f.payload as { requestId: string }).requestId === reqId,
+        `resolved ${i}`
+      );
+      await c.waitFor(
+        (f) =>
+          f.kind === "event" &&
+          f.type === "session_status" &&
+          (f.payload as { status?: string }).status === "idle",
+        `idle ${i}`
+      );
+    }
+    expect(seenIds.size).toBe(2);
+    c.ws.close();
+  });
 });

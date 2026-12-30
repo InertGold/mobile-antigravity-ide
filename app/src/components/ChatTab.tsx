@@ -109,6 +109,7 @@ export function ChatTab() {
   const serverPendingPermissions = useIdeStore((s) => s.serverPendingPermissions);
   const serverPendingAuthoritative = useIdeStore((s) => s.serverPendingAuthoritative);
   const permissionSyncInFlight = useIdeStore((s) => s.permissionSyncInFlight);
+  const permissionSyncError = useIdeStore((s) => s.permissionSyncError);
   const syncSessionState = useIdeStore((s) => s.syncSessionState);
   const setProjectModalOpen = useIdeStore((s) => s.setProjectModalOpen);
   const setArtifactsOpen = useIdeStore((s) => s.setArtifactsOpen);
@@ -139,13 +140,17 @@ export function ChatTab() {
   }, [chatsSheetOpen]);
 
   const view = useMemo(() => deriveSessionView(events), [events]);
+  // When bridge snapshot is authoritative (replay_complete / GET /api/sessions/:id),
+  // never filter live server pendingPermissions against historical resolvedIds from prior restarts.
   const pendingPermissions = useMemo(
     () =>
-      mergePendingPermissions(
-        serverPendingAuthoritative ? [] : view.pendingPermissions,
-        serverPendingPermissions,
-        view.resolvedPermissionIds
-      ),
+      serverPendingAuthoritative
+        ? serverPendingPermissions
+        : mergePendingPermissions(
+            view.pendingPermissions,
+            serverPendingPermissions,
+            view.resolvedPermissionIds
+          ),
     [
       serverPendingAuthoritative,
       view.pendingPermissions,
@@ -516,7 +521,8 @@ export function ChatTab() {
       {isApprovalMismatch && (
         <PermissionResyncBar
           syncing={permissionSyncInFlight}
-          onResync={() => void syncSessionState()}
+          error={permissionSyncError}
+          onResync={() => void syncSessionState(undefined, { manual: true })}
           onCancel={cancelTurn}
         />
       )}
@@ -707,10 +713,12 @@ function ToolCallCard({ tool }: { tool: ToolCallItem }) {
 
 export function PermissionResyncBar({
   syncing,
+  error,
   onResync,
   onCancel,
 }: {
   syncing: boolean;
+  error?: string | null;
   onResync: () => void;
   onCancel: () => void;
 }) {
@@ -719,33 +727,43 @@ export function PermissionResyncBar({
       className="shrink-0 px-3 py-2 bg-surface border-t border-warn/50 z-20"
       data-testid="permission-resync-dock"
     >
-      <div className="rounded-xl bg-elevated border border-warn/50 p-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <ShieldAlert className="w-4 h-4 text-warn shrink-0" />
-          <span className="text-[12px] text-ink truncate">
-            Approval prompt pending sync
-          </span>
+      <div className="rounded-xl bg-elevated border border-warn/50 p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="w-4 h-4 text-warn shrink-0" />
+            <span className="text-[12px] text-ink truncate">
+              {syncing ? "Syncing approval…" : "Approval prompt pending sync"}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={syncing}
+              data-testid="perm-resync-btn"
+              onClick={onResync}
+              className="h-8 px-2.5 rounded-lg bg-accent/15 border border-accent/40 text-accent text-[11.5px] font-medium flex items-center gap-1 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+              {syncing ? "Syncing…" : "Re-sync"}
+            </button>
+            <button
+              type="button"
+              data-testid="perm-fallback-cancel-btn"
+              onClick={onCancel}
+              className="h-8 px-2.5 rounded-lg bg-err/15 border border-err/40 text-err text-[11.5px] font-medium"
+            >
+              Cancel
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={syncing}
-            data-testid="perm-resync-btn"
-            onClick={onResync}
-            className="h-8 px-2.5 rounded-lg bg-accent/15 border border-accent/40 text-accent text-[11.5px] font-medium flex items-center gap-1 disabled:opacity-50"
+        {error && (
+          <p
+            data-testid="perm-resync-error"
+            className="text-[11px] text-err m-0 break-words"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
-            Re-sync
-          </button>
-          <button
-            type="button"
-            data-testid="perm-fallback-cancel-btn"
-            onClick={onCancel}
-            className="h-8 px-2.5 rounded-lg bg-err/15 border border-err/40 text-err text-[11.5px] font-medium"
-          >
-            Cancel
-          </button>
-        </div>
+            {error}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -768,8 +786,13 @@ export function PermissionApprovalCard({
     return () => window.clearTimeout(timer);
   }, [clicked]);
 
-  const title =
+  const formattedCommand = formatPermissionInput(req);
+  const rawTitle =
     req.title || req.toolCall?.title || req.toolCall?.name || req.toolCall?.kind || "tool";
+  const title =
+    rawTitle.trim() === formattedCommand.trim()
+      ? req.toolCall?.name || req.toolCall?.kind || "Command"
+      : rawTitle;
 
   return (
     <div
@@ -798,7 +821,7 @@ export function PermissionApprovalCard({
       </div>
 
       <pre className="p-2 rounded-lg bg-canvas border border-line text-[11px] font-mono text-ink overflow-x-auto max-h-20 m-0 whitespace-pre-wrap break-all">
-        {formatPermissionInput(req)}
+        {formattedCommand}
       </pre>
 
       <div className="flex items-center gap-1.5 flex-wrap">

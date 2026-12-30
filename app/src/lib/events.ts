@@ -319,7 +319,7 @@ export function classifyPermissionActions(
 export function mergePendingPermissions(
   derived: PermissionRequestPayload[],
   snapshot: PermissionRequestPayload[],
-  resolvedIds: string[]
+  resolvedIds: string[] = []
 ): PermissionRequestPayload[] {
   const resolved = new Set(resolvedIds);
   const byId = new Map<string, PermissionRequestPayload>();
@@ -634,7 +634,10 @@ export function deriveSessionView(events: BridgeEvent[]): DerivedSessionView {
           null;
         const fallbackTool = tcId ? toolsById.get(tcId) ?? null : null;
         const payload = normalizePermissionRequest(evt.payload, evt.session_id, fallbackTool);
-        if (payload?.requestId && !resolvedIds.has(payload.requestId)) {
+        if (payload?.requestId) {
+          // Do not permanently blacklist reused requestIds from earlier turns/restarts;
+          // events are ordered chronologically by event_id so later permission_resolved clears it.
+          resolvedIds.delete(payload.requestId);
           pendingById.set(payload.requestId, payload);
         }
         break;

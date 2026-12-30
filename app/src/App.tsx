@@ -73,11 +73,13 @@ export function App() {
 
   const { pendingCount, diffCount } = useMemo(() => {
     const view = deriveSessionView(events);
-    const mergedPending = mergePendingPermissions(
-      serverPendingAuthoritative ? [] : view.pendingPermissions,
-      serverPendingPermissions,
-      view.resolvedPermissionIds
-    );
+    const mergedPending = serverPendingAuthoritative
+      ? serverPendingPermissions
+      : mergePendingPermissions(
+          view.pendingPermissions,
+          serverPendingPermissions,
+          view.resolvedPermissionIds
+        );
     const activeAcp = view.diffs.filter((d) => !resolvedDiffKeys[d.id]);
     const acpPaths = new Set(
       activeAcp.map((d) => normalizeToRelativePath(d.path, activeProject?.path ?? null))

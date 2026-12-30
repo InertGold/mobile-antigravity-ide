@@ -1,4 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { childEnvWithoutPort, redactSensitive, type BridgeConfig } from "../config.ts";
 import type { EventStore } from "../db/store.ts";
@@ -286,7 +287,6 @@ function spawnAgyAcp(agyBin: string, cwd: string): SpawnedStream {
 export class AcpSessionManager {
   private readonly managed = new Map<string, ManagedSession>();
   private readonly connecting = new Map<string, Promise<ManagedSession>>();
-  private permissionSeq = 0;
 
   constructor(
     private readonly config: BridgeConfig,
@@ -486,8 +486,9 @@ export class AcpSessionManager {
         }
 
         const acpRequestId = normalizeAcpRequestId(requestId);
-        this.permissionSeq += 1;
-        const uniqueRequestId = `perm_${sessionId.slice(0, 8)}_${this.permissionSeq}`;
+        // Use a UUID suffix instead of an in-memory counter so permission IDs
+        // never collide with historical SQLite permission_resolved rows after bridge restarts.
+        const uniqueRequestId = `perm_${sessionId.slice(0, 8)}_${randomUUID().slice(0, 12)}`;
         const expiresAt = new Date(Date.now() + this.config.permissionTimeoutMs).toISOString();
 
         const rawParamsRec = asRecord(params);

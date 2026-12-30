@@ -90,6 +90,46 @@ describe("ChatTab sticky permission approval bar", () => {
     expect(html).toContain('data-testid="perm-fallback-cancel-btn"');
     expect(html).toContain("Re-sync");
     expect(html).toContain("Cancel");
+
+    const syncingHtml = renderToStaticMarkup(
+      <PermissionResyncBar
+        syncing={true}
+        error="HTTP 502 Bad Gateway"
+        onResync={() => {}}
+        onCancel={() => {}}
+      />
+    );
+    expect(syncingHtml).toContain("Syncing…");
+    expect(syncingHtml).toContain('data-testid="perm-resync-error"');
+    expect(syncingHtml).toContain("HTTP 502 Bad Gateway");
+  });
+
+  test("deduplicates title when ACP sets title equal to the full CommandLine", () => {
+    const cmd = "bun -e 'console.log(3000)'";
+    const html = renderToStaticMarkup(
+      <PermissionApprovalCard
+        req={{
+          requestId: "perm_dedupe",
+          acpRequestId: "1",
+          sessionId: "sess-1",
+          acpSessionId: "acp-1",
+          title: cmd,
+          command: cmd,
+          isDaemon: true,
+          toolCall: { name: "run_command", kind: "execute", title: cmd },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          expiresAt: "",
+          rawParams: null,
+        }}
+        onRespond={() => true}
+      />
+    );
+    expect(html).toContain(">run_command<");
+    expect(html).toContain(">Daemon<");
+    expect(html.split("console.log(3000)").length - 1).toBe(1);
   });
 
   test("formats empty or raw hex session titles as New Chat and removes native select", () => {

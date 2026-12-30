@@ -187,4 +187,65 @@ describe("defensive permission payload parsing and state derivation", () => {
     expect(merged[0]?.isDaemon).toBe(true);
     expect(merged[0]?.options.length).toBe(2);
   });
+
+  test("regression: reused requestId after bridge restart is NOT suppressed by earlier permission_resolved", () => {
+    const bunCmd = "bun -e '\nconst server = Bun.serve({ port: 3000 });\n'";
+    const events: BridgeEvent[] = [
+      {
+        event_id: 100,
+        session_id: "2b467c20-1178-46b8-95d7-3cf9014b5c7d",
+        type: "session/request_permission",
+        created_at: 1000,
+        payload: {
+          requestId: "perm_2b467c20_1",
+          sessionId: "2b467c20-1178-46b8-95d7-3cf9014b5c7d",
+          toolCall: { title: "old" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      },
+      {
+        event_id: 101,
+        session_id: "2b467c20-1178-46b8-95d7-3cf9014b5c7d",
+        type: "permission_resolved",
+        created_at: 1001,
+        payload: {
+          requestId: "perm_2b467c20_1",
+          outcome: { outcome: "selected", optionId: "allow" },
+          reason: "user",
+        },
+      },
+      {
+        event_id: 362,
+        session_id: "2b467c20-1178-46b8-95d7-3cf9014b5c7d",
+        type: "session/request_permission",
+        created_at: 2000,
+        payload: {
+          requestId: "perm_2b467c20_1",
+          acpRequestId: "1",
+          sessionId: "2b467c20-1178-46b8-95d7-3cf9014b5c7d",
+          title: bunCmd,
+          command: bunCmd,
+          isDaemon: true,
+          toolCall: {
+            toolCallId: "call_1",
+            name: "run_command",
+            kind: "execute",
+            status: "pending",
+            title: bunCmd,
+            rawInput: { CommandLine: bunCmd, IsDaemon: true },
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      },
+    ];
+
+    const view = deriveSessionView(events);
+    expect(view.pendingPermissions.length).toBe(1);
+    expect(view.pendingPermissions[0]?.requestId).toBe("perm_2b467c20_1");
+    expect(view.pendingPermissions[0]?.isDaemon).toBe(true);
+    expect(view.resolvedPermissionIds).toEqual([]);
+  });
 });

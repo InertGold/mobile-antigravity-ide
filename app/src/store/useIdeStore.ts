@@ -126,7 +126,8 @@ interface IdeState {
   serverPendingPermissions: PermissionRequestPayload[];
   serverPendingAuthoritative: boolean;
   permissionSyncInFlight: boolean;
-  syncSessionState: (sessionId?: string) => Promise<void>;
+  permissionSyncError: string | null;
+  syncSessionState: (sessionId?: string, options?: { manual?: boolean }) => Promise<void>;
 
   // Files & Editor
   files: FileEntry[];
@@ -400,6 +401,7 @@ function connectWsForSession(
             serverPendingPermissions: replayedPending,
             serverPendingAuthoritative: Array.isArray(frame.pendingPermissions),
             pendingCountOverride: replayedPending.length || frame.pendingPermissionRequestIds.length,
+            permissionSyncError: null,
           };
         });
         if (needsResync) {
@@ -543,10 +545,11 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   serverPendingPermissions: [],
   serverPendingAuthoritative: false,
   permissionSyncInFlight: false,
-  syncSessionState: async (sessionIdOverride) => {
+  permissionSyncError: null,
+  syncSessionState: async (sessionIdOverride, options) => {
     const sessionId = sessionIdOverride ?? get().activeSessionId;
     if (!sessionId || get().permissionSyncInFlight) return;
-    set({ permissionSyncInFlight: true });
+    set({ permissionSyncInFlight: true, permissionSyncError: null });
     try {
       const snapshot = await fetchSessionState(sessionId);
       if (get().activeSessionId !== sessionId) return;
@@ -572,19 +575,39 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         }
       }
 
-      syncKeepaliveTimer(snapshot.status);
+      // Strictly derive status from live pendingPermissions so "Syncing approval..." never sticks.
+      const effectiveStatus: SessionStatus =
+        normalizedPending.length > 0
+          ? "awaiting_approval"
+          : snapshot.status === "awaiting_approval"
+            ? "idle"
+            : snapshot.status;
+
+      syncKeepaliveTimer(effectiveStatus);
       void setLastEventId(sessionId, nextLast);
       set({
         events: mergedEvents,
         eventIdSet: mergedSet,
         lastEventId: nextLast,
-        sessionStatus: snapshot.status,
+        sessionStatus: effectiveStatus,
         serverPendingPermissions: normalizedPending,
         serverPendingAuthoritative: true,
         pendingCountOverride: normalizedPending.length,
+        permissionSyncError: null,
       });
-    } catch {
-      // Leave current state intact on transient sync failure
+
+      if (options?.manual && normalizedPending.length === 0) {
+        get().showToast("info", "Synced — no pending approval.");
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "Failed to sync approval state.";
+      set({ permissionSyncError: message });
+      if (options?.manual) {
+        get().showToast("err", message);
+      }
     } finally {
       set({ permissionSyncInFlight: false });
     }
@@ -679,6 +702,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       sessionStatus: "idle",
       serverPendingPermissions: [],
       serverPendingAuthoritative: false,
+      permissionSyncError: null,
       pendingCountOverride: 0,
       resolvedDiffKeys: {},
       wsState: get().bridgeReachable ? "ready" : "offline",
@@ -1146,6 +1170,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       lastEventId: 0,
       serverPendingPermissions: [],
       serverPendingAuthoritative: false,
+      permissionSyncError: null,
       pendingCountOverride: 0,
       resolvedDiffKeys: {},
       wsState: "reconnecting",
@@ -1179,7 +1204,13 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
       const merged = mergeEventsDedup([], {}, allEvents);
       const sessionMeta = get().sessions.find((s) => s.id === sessionId);
-      const resolvedStatus = snapshot?.status ?? sessionMeta?.status ?? "idle";
+      const rawStatus = snapshot?.status ?? sessionMeta?.status ?? "idle";
+      const resolvedStatus: SessionStatus =
+        snapshotPending.length > 0
+          ? "awaiting_approval"
+          : snapshot && rawStatus === "awaiting_approval"
+            ? "idle"
+            : rawStatus;
       syncKeepaliveTimer(resolvedStatus);
       set({
         events: merged.events,
@@ -1188,6 +1219,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         sessionStatus: resolvedStatus,
         serverPendingPermissions: snapshotPending,
         serverPendingAuthoritative: Boolean(snapshot && Array.isArray(snapshot.pendingPermissions)),
+        permissionSyncError: null,
         pendingCountOverride: snapshotPending.length,
         sessionBusy: false,
       });
