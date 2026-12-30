@@ -22,6 +22,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import logoMarkUrl from "./assets/logo-mark.png";
 import {
   DEFAULT_IDLE_TIMEOUT_MINUTES,
   DEFAULT_TARGET_REPO,
@@ -92,32 +93,17 @@ const FOCUS_RING_DANGER =
 function BrandMark() {
   return (
     <div
-      className="instrument-mark flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px]"
+      className="instrument-mark flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px] bg-[#101723]"
       aria-hidden="true"
     >
-      <svg
-        width="32"
-        height="32"
-        viewBox="2.5 2.5 19 19"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <path
-          d="M5.5 14.5C4.5 11.4 6.2 7.8 9.6 6.2C13 4.6 17 5.7 18.7 8.8"
-          stroke="#f1f5f9"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-        <path
-          d="M18.6 10.6C19.3 13.7 17.5 17 14.2 18.4C10.9 19.7 7.2 18.6 5.6 15.8"
-          stroke="#7c8aa0"
-          strokeWidth="1.65"
-          strokeLinecap="round"
-          strokeDasharray="2 3"
-        />
-        <circle cx="12" cy="12" r="2.7" fill="#f1f5f9" />
-        <circle cx="18.7" cy="8.8" r="1.9" fill="#94a3b8" />
-      </svg>
+      <img
+        src={logoMarkUrl}
+        alt=""
+        width={48}
+        height={48}
+        className="pointer-events-none h-full w-full select-none object-contain"
+        draggable={false}
+      />
     </div>
   );
 }
