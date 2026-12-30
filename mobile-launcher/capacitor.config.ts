@@ -4,9 +4,9 @@ const config: CapacitorConfig = {
   appId: "io.github.inertgold.zerogravityide",
   appName: "Zero Gravity",
   webDir: "dist",
-  backgroundColor: "#0b101b",
+  backgroundColor: "#090d16",
   android: {
-    backgroundColor: "#0b101b",
+    backgroundColor: "#090d16",
   },
   plugins: {
     CapacitorHttp: {

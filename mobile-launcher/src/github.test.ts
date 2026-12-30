@@ -32,9 +32,17 @@ import {
 } from "./github.ts";
 import {
   DEFAULT_IDLE_TIMEOUT_MINUTES,
+  LAUNCHER_VERSION,
+  REPO_LINKS,
   parseRepoSlug,
   resolveLauncherConfig,
 } from "./config.ts";
+import {
+  formatEllipsis,
+  formatMachineSpec,
+  getMachineRawLabel,
+  getStatusPresentation,
+} from "./telemetry.ts";
 
 describe("Device Flow authentication", () => {
   it("requests a device code with scope codespace read:user", async () => {
@@ -989,6 +997,93 @@ describe("60m idle timeout, no-store status fetches, and resilient stop", () => 
           throw new TypeError("Failed to fetch");
         }),
       (err: unknown) => err instanceof GitHubApiError && err.status === 409,
+    );
+  });
+});
+
+describe("Telemetry formatting and launcher metadata", () => {
+  it("formats basicLinux32gb and fallback machine specs cleanly", () => {
+    assert.equal(formatMachineSpec("basicLinux32gb"), "2-Core · 32G");
+    assert.equal(
+      formatMachineSpec({
+        name: "basicLinux32gb",
+        cpus: 2,
+        memory_in_bytes: 8 * 1024 ** 3,
+      }),
+      "2-Core · 32G",
+    );
+    assert.equal(
+      formatMachineSpec({ name: "standardLinux32gb", cpus: 4 }),
+      "4-Core · 32G",
+    );
+    assert.equal(
+      formatMachineSpec({ name: "customLinux64gb", cpus: 4 }),
+      "4-Core · 64G",
+    );
+    assert.equal(
+      formatMachineSpec({
+        name: "mysteryBox",
+        cpus: 2,
+        memory_in_bytes: 8 * 1024 ** 3,
+      }),
+      "2-Core · 8G",
+    );
+    assert.equal(formatMachineSpec({ name: "mysteryBox", cpus: 2 }), "2-Core");
+    assert.equal(
+      formatMachineSpec({ display_name: "4-core, 16 GB RAM, 64 GB storage" }),
+      "4-Core · 64G",
+    );
+    assert.equal(
+      formatMachineSpec({ display_name: "Standard GPU" }),
+      "Standard GPU",
+    );
+    assert.equal(formatMachineSpec({ name: "unknownSku" }), "unknownSku");
+    assert.equal(formatMachineSpec(null), "2-Core · 32G");
+    assert.equal(formatMachineSpec("   "), "2-Core · 32G");
+    assert.equal(
+      getMachineRawLabel({ name: "basicLinux32gb", display_name: "2-core" }),
+      "2-core",
+    );
+    assert.equal(getMachineRawLabel(null), "basicLinux32gb");
+  });
+
+  it("maps Codespace states to instrument status labels and semantic tones", () => {
+    assert.equal(getStatusPresentation(null).label, "NO DEVBOX");
+    assert.equal(getStatusPresentation(null).tone, "empty");
+
+    assert.equal(getStatusPresentation("Available").label, "AVAILABLE");
+    assert.equal(getStatusPresentation("Available").tone, "available");
+
+    assert.equal(getStatusPresentation("Shutdown").label, "STOPPED");
+    assert.equal(getStatusPresentation("Stopped").label, "STOPPED");
+    assert.equal(getStatusPresentation("Shutdown").tone, "stopped");
+
+    assert.equal(getStatusPresentation("Starting").label, "WAKING");
+    assert.equal(getStatusPresentation("Starting").tone, "waking");
+    assert.equal(getStatusPresentation("Queued").label, "QUEUED");
+
+    assert.equal(getStatusPresentation("ShuttingDown").label, "STOPPING");
+    assert.equal(getStatusPresentation("ShuttingDown").tone, "stopping");
+
+    assert.equal(getStatusPresentation("Failed").label, "FAILED");
+    assert.equal(getStatusPresentation("Failed").tone, "error");
+  });
+
+  it("formats trailing ASCII ellipses and exposes version + repo footer links", () => {
+    assert.equal(formatEllipsis("Waking Devbox..."), "Waking Devbox…");
+    assert.equal(formatEllipsis("Ready"), "Ready");
+    assert.equal(LAUNCHER_VERSION, "1.2.1");
+    assert.equal(
+      REPO_LINKS.github,
+      "https://github.com/InertGold/mobile-antigravity-ide",
+    );
+    assert.equal(
+      REPO_LINKS.releases,
+      "https://github.com/InertGold/mobile-antigravity-ide/releases",
+    );
+    assert.equal(
+      REPO_LINKS.issues,
+      "https://github.com/InertGold/mobile-antigravity-ide/issues",
     );
   });
 });

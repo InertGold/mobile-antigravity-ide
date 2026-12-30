@@ -25,7 +25,10 @@ import {
 import {
   DEFAULT_IDLE_TIMEOUT_MINUTES,
   DEFAULT_TARGET_REPO,
+  IDE_PORT,
+  LAUNCHER_VERSION,
   PREF_KEYS,
+  REPO_LINKS,
   getDefaultClientId,
   isValidClientId,
   parseRepoSlug,
@@ -69,13 +72,26 @@ import {
   subscribeLifecycleEvents,
   writePref,
 } from "./native.ts";
+import {
+  formatEllipsis,
+  formatMachineSpec,
+  getMachineRawLabel,
+  getStatusPresentation,
+} from "./telemetry.ts";
 
 type Screen = "booting" | "welcome" | "device" | "dashboard";
+
+const TRANSITION_BUTTON_CLASSES =
+  "transition-[background-color,border-color,color,transform,opacity] duration-150";
+const FOCUS_RING_LIGHT =
+  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f1f5f9]";
+const FOCUS_RING_DANGER =
+  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#fca5a5]";
 
 function BrandMark() {
   return (
     <div
-      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#28364e] bg-[#121926]"
+      className="instrument-mark flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px]"
       aria-hidden="true"
     >
       <svg
@@ -87,63 +103,26 @@ function BrandMark() {
       >
         <path
           d="M5.5 14.5C4.5 11.4 6.2 7.8 9.6 6.2C13 4.6 17 5.7 18.7 8.8"
-          stroke="#5b9dff"
+          stroke="#f1f5f9"
           strokeWidth="2"
           strokeLinecap="round"
         />
         <path
           d="M18.6 10.6C19.3 13.7 17.5 17 14.2 18.4C10.9 19.7 7.2 18.6 5.6 15.8"
-          stroke="#98a8c0"
-          strokeWidth="1.6"
+          stroke="#7c8aa0"
+          strokeWidth="1.5"
           strokeLinecap="round"
           strokeDasharray="2 3"
         />
-        <circle cx="12" cy="12" r="2.6" fill="#eef2f8" />
-        <circle cx="18.7" cy="8.8" r="1.8" fill="#5b9dff" />
+        <circle cx="12" cy="12" r="2.5" fill="#f1f5f9" />
+        <circle cx="18.7" cy="8.8" r="1.7" fill="#94a3b8" />
       </svg>
     </div>
   );
 }
 
-function StatusBadge({ state }: { state: string | null }) {
-  if (!state) {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-[#2a3952] bg-[#182233] px-2.5 py-1 text-xs font-medium text-[#98a8c0]">
-        <span className="h-2 w-2 rounded-full bg-[#6c7d97]" />
-        No Devbox yet
-      </span>
-    );
-  }
-  if (state === "Available") {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1d5b47] bg-[#102b24] px-2.5 py-1 text-xs font-medium text-[#34d399]">
-        <span className="h-2 w-2 rounded-full bg-[#34d399]" />
-        Available
-      </span>
-    );
-  }
-  if (isCodespaceTransitioning(state)) {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-[#5c481c] bg-[#2a2110] px-2.5 py-1 text-xs font-medium text-[#fbbf24]">
-        <Loader2 className="h-3 w-3 animate-spin" />
-        {state}
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1.5 rounded-full border border-[#2a3952] bg-[#182233] px-2.5 py-1 text-xs font-medium text-[#98a8c0]">
-      <span className="h-2 w-2 rounded-full bg-[#8a9ab3]" />
-      {state}
-    </span>
-  );
-}
-
 function formatCodeDisplay(code: string): string {
-  const clean = code.trim();
-  if (clean.includes("-")) {
-    return clean.replace("-", " - ");
-  }
-  return clean;
+  return code.trim().toUpperCase();
 }
 
 function isAbortError(err: unknown): boolean {
@@ -170,8 +149,10 @@ export function App() {
   const [customRepo, setCustomRepo] = useState("");
   const [clientIdDraft, setClientIdDraft] = useState("");
   const [repoDraft, setRepoDraft] = useState(DEFAULT_TARGET_REPO);
+  const [setupNotesToggle, setSetupNotesToggle] = useState<boolean | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState<string | null>(null);
+  const [hasLoadedDashboard, setHasLoadedDashboard] = useState(false);
 
   const [deviceData, setDeviceData] = useState<DeviceCodeResponse | null>(null);
   const [pollInterval, setPollInterval] = useState(5);
@@ -271,6 +252,8 @@ export function App() {
       setIsStopping(false);
       setIsRefreshing(false);
       setIsStartingAuth(false);
+      setHasLoadedDashboard(false);
+      setSetupNotesToggle(null);
       setInfoNote(null);
       setError(message ?? null);
       setScreen("welcome");
@@ -328,6 +311,8 @@ export function App() {
           }
           const match = findTargetCodespace(allSpaces, targetRepoFullName);
           setCodespace(match);
+          setHasLoadedDashboard(true);
+
           if (match?.state === "ShuttingDown") {
             setInfoNote(
               "Workspace stopping to save your free monthly core-hours.",
@@ -344,6 +329,9 @@ export function App() {
                 : prev,
             );
           } else if (!match || match.state === "Available") {
+            if (match?.state === "Available") {
+              setProgressLabel((prev) => (prev === "Ready" ? null : prev));
+            }
             setInfoNote((prev) =>
               prev &&
               (prev.startsWith("Workspace stop") ||
@@ -559,6 +547,15 @@ export function App() {
     }
   }, [deviceData]);
 
+  const handleOpenExternalLink = useCallback(async (url: string) => {
+    setError(null);
+    try {
+      await openExternalBrowser(url, { fullscreen: false });
+    } catch {
+      setError(`Open ${url} in your browser.`);
+    }
+  }, []);
+
   const handleOpenGitHubVerify = useCallback(async () => {
     if (!deviceData) return;
     setError(null);
@@ -761,7 +758,7 @@ export function App() {
       if (controller.signal.aborted) return;
       dashboardMutationSeqRef.current += 1;
       setCodespace(ready);
-      setProgressLabel("Ready");
+      setProgressLabel(null);
       await handleOpenIde(ready);
     } catch (err) {
       if (isAbortError(err)) {
@@ -940,10 +937,10 @@ export function App() {
     isWorking || isStopping || Boolean(transitionalLabel);
 
   const primaryCtaLabel = useMemo(() => {
-    if (isStopping) return "Stopping Devbox...";
-    if (isWorking && progressLabel) return progressLabel;
-    if (transitionalLabel) return transitionalLabel;
-    if (!codespace) return "Create & Launch IDE";
+    if (isStopping) return "Stopping Devbox…";
+    if (isWorking && progressLabel) return formatEllipsis(progressLabel);
+    if (transitionalLabel) return formatEllipsis(transitionalLabel);
+    if (!codespace) return "Create Workspace";
     if (isCodespaceRunning(codespace.state)) return "Open IDE";
     return "Wake & Open IDE";
   }, [codespace, isStopping, isWorking, progressLabel, transitionalLabel]);
@@ -954,140 +951,188 @@ export function App() {
       (isCodespaceTransitioning(codespace?.state ?? "") &&
         codespace?.state !== "ShuttingDown"));
 
-  const machineLabel =
-    codespace?.machine?.name ||
-    codespace?.machine?.display_name ||
-    "basicLinux32gb (2 cores)";
+  const statusMeta = useMemo(
+    () => getStatusPresentation(codespace?.state ?? null),
+    [codespace?.state],
+  );
+
+  const computeSpec = useMemo(
+    () => formatMachineSpec(codespace?.machine),
+    [codespace?.machine],
+  );
+
+  const machineRawLabel = useMemo(
+    () => getMachineRawLabel(codespace?.machine),
+    [codespace?.machine],
+  );
 
   const idleMinutes =
     codespace?.idle_timeout_minutes ?? DEFAULT_IDLE_TIMEOUT_MINUTES;
 
+  const isSetupNotesExpanded =
+    setupNotesToggle ?? (hasLoadedDashboard && codespace === null);
+
   const userInitial = (user?.login?.charAt(0) || "G").toUpperCase();
 
+  const hasActiveProgressBanner =
+    isWorking || (Boolean(progressLabel) && progressLabel !== "Ready");
+  const isShuttingDownBanner =
+    isStopping || codespace?.state === "ShuttingDown";
+  const showCardErrorBanner = statusMeta.tone === "error";
+  const showCardInfoBanner =
+    Boolean(infoNote) && codespace?.state !== "Available";
+  const showDynamicStatusStrip =
+    hasActiveProgressBanner ||
+    isShuttingDownBanner ||
+    showCardErrorBanner ||
+    showCardInfoBanner;
+
+  const workspaceHeading =
+    codespace?.display_name || codespace?.name || "No workspace yet";
+
   return (
-    <div className="flex min-h-[100dvh] w-full flex-col bg-[#0b101b] text-[#eef2f8] pt-safe pb-safe">
+    <div className="pt-safe pb-safe flex min-h-[100dvh] w-full flex-col bg-[#090d16] text-[#f1f5f9]">
       <main className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-5">
-        <header className="flex items-start justify-between gap-3 pb-7 pt-2">
+        <header className="pb-5 pt-2">
           <div className="flex items-center gap-3">
             <BrandMark />
-            <div className="min-w-0">
-              <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[#eef2f8]">
-                Zero Gravity IDE
-              </h1>
-              <p className="mt-0.5 text-[13px] leading-snug text-[#98a8c0]">
-                Unofficial mobile workspace for{" "}
-                <code className="font-mono text-[12px] text-[#c7d6ec]">agy</code>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h1
+                  translate="no"
+                  className="truncate text-[19px] font-bold leading-none tracking-[-0.025em] text-[#f1f5f9]"
+                >
+                  Zero Gravity
+                </h1>
+                <span
+                  translate="no"
+                  className="instrument-well shrink-0 rounded-[6px] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-tight tabular-nums text-[#94a3b8]"
+                >
+                  v{LAUNCHER_VERSION}
+                </span>
+              </div>
+              <p className="mt-1.5 truncate whitespace-nowrap text-[13px] font-medium leading-none text-[#7c8aa0]">
+                Mobile IDE for Antigravity
               </p>
             </div>
           </div>
-
-          {screen === "dashboard" && (
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="mt-1 inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-2 text-[12px] font-medium text-[#98a8c0] transition-colors hover:bg-[#182233] hover:text-[#eef2f8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Sign Out
-            </button>
-          )}
         </header>
 
         {error && (
           <div
             role="alert"
-            className="mb-5 flex items-start gap-2.5 rounded-xl border border-[#5f2a2a] bg-[#241317] px-3.5 py-3 text-[13px] leading-snug text-[#fca5a5]"
+            aria-live="polite"
+            className="mb-4 flex items-start gap-2.5 rounded-[10px] border border-[rgba(248,113,113,0.28)] bg-[#141016] px-3.5 py-2.5 text-[13px] leading-snug text-[#fca5a5]"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#f87171]" />
+            <AlertCircle
+              aria-hidden="true"
+              className="mt-0.5 h-4 w-4 shrink-0 text-[#f87171]"
+            />
             <p className="flex-1 break-words">{error}</p>
             <button
               type="button"
               onClick={() => setError(null)}
               aria-label="Dismiss error"
-              className="shrink-0 rounded p-0.5 text-[#fca5a5] hover:bg-[#3a1d22]"
+              className={`-my-2 -mr-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-[6px] text-[#fca5a5] hover:bg-[rgba(248,113,113,0.12)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_DANGER}`}
             >
-              <X className="h-4 w-4" />
+              <X aria-hidden="true" className="h-4 w-4" />
             </button>
           </div>
         )}
 
         {screen === "booting" && (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 py-12 text-[#98a8c0]">
-            <Loader2 className="h-6 w-6 animate-spin text-[#5b9dff]" />
-            <p className="text-[13px]">Checking saved GitHub session...</p>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 py-14 text-[#94a3b8]">
+            <Loader2
+              aria-hidden="true"
+              className="h-5 w-5 animate-spin text-[#94a3b8]"
+            />
+            <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#7c8aa0]">
+              Checking session…
+            </p>
           </div>
         )}
 
         {screen === "welcome" && (
           <section className="flex flex-1 flex-col">
-            <p className="text-[15px] leading-relaxed text-[#c6d2e4]">
-              Launch your personal Linux Devbox inside your own free GitHub
-              Codespaces tier and code straight from your phone.
+            <h2 className="text-balance text-[21px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]">
+              Your cloud devbox, on your phone.
+            </h2>
+            <p className="mt-2 text-[14px] leading-relaxed text-[#94a3b8]">
+              Connect your GitHub account to provision and launch a personal
+              Linux workspace inside your own Codespaces quota.
             </p>
 
-            <ol className="mt-6 divide-y divide-[#1d283b] border-y border-[#1d283b]">
-              <li className="flex items-start gap-3.5 py-4">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#2d3e5b] bg-[#121926] text-[12px] font-semibold text-[#5b9dff]">
-                  1
-                </span>
-                <div>
-                  <p className="text-[14px] font-medium text-[#eef2f8]">
-                    Sign in with GitHub
-                  </p>
-                  <p className="mt-0.5 text-[13px] leading-snug text-[#98a8c0]">
-                    Uses device code sign-in with Codespaces access only.
-                  </p>
-                </div>
-              </li>
-              <li className="flex items-start gap-3.5 py-4">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#2d3e5b] bg-[#121926] text-[12px] font-semibold text-[#5b9dff]">
-                  2
-                </span>
-                <div>
-                  <p className="text-[14px] font-medium text-[#eef2f8]">
-                    Auto-start free cloud Devbox
-                  </p>
-                  <p className="mt-0.5 text-[13px] leading-snug text-[#98a8c0]">
-                    Creates or wakes a 2-core workspace with a{" "}
-                    {`${DEFAULT_IDLE_TIMEOUT_MINUTES}-minute idle`} stop.
-                  </p>
-                </div>
-              </li>
-              <li className="flex items-start gap-3.5 py-4">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#2d3e5b] bg-[#121926] text-[12px] font-semibold text-[#5b9dff]">
-                  3
-                </span>
-                <div>
-                  <p className="text-[14px] font-medium text-[#eef2f8]">
-                    Sign in with Google &amp; code
-                  </p>
-                  <p className="mt-0.5 text-[13px] leading-snug text-[#98a8c0]">
-                    Connect your Antigravity account inside the opened IDE.
-                  </p>
-                </div>
-              </li>
-            </ol>
+            <div className="instrument-card mt-5 overflow-hidden rounded-[14px]">
+              <ol className="divide-y divide-[rgba(255,255,255,0.08)]">
+                <li className="flex items-start gap-3.5 px-4 py-3.5">
+                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                    01
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
+                      Authorize with GitHub
+                    </p>
+                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
+                      Device code sign-in scoped to Codespaces and profile only.
+                    </p>
+                  </div>
+                </li>
+                <li className="flex items-start gap-3.5 px-4 py-3.5">
+                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                    02
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
+                      Boot a 2-core Devbox
+                    </p>
+                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
+                      Provisions on demand with a{" "}
+                      <span className="font-mono text-[12px] tabular-nums text-[#f1f5f9]">
+                        {DEFAULT_IDLE_TIMEOUT_MINUTES}m
+                      </span>{" "}
+                      auto-stop guard.
+                    </p>
+                  </div>
+                </li>
+                <li className="flex items-start gap-3.5 px-4 py-3.5">
+                  <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold tabular-nums tracking-[0.08em] text-[#7c8aa0]">
+                    03
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-semibold leading-snug text-[#f1f5f9]">
+                      Sign in with Google &amp; code
+                    </p>
+                    <p className="mt-0.5 text-[13px] leading-snug text-[#94a3b8]">
+                      Authenticate Antigravity directly inside the opened IDE.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </div>
 
-            <div className="mt-7">
+            <div className="mt-5">
               <button
                 type="button"
                 disabled={isStartingAuth}
                 onClick={() => void handleStartSignIn()}
-                className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#5b9dff] px-4 py-3 text-[15px] font-semibold text-[#07111f] transition-colors hover:bg-[#78b0ff] disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] disabled:opacity-70 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
               >
                 {isStartingAuth ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Requesting code...
+                    <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
+                    Requesting code…
                   </>
                 ) : (
                   "Sign in with GitHub"
                 )}
               </button>
 
-              <p className="mt-3 flex items-center justify-center gap-1.5 text-center text-[12px] text-[#6c7d97]">
-                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#5b9dff]" />
-                Token stays strictly on this device. $0 hosting.
+              <p className="mt-3 flex items-center justify-center gap-1.5 text-center font-mono text-[11px] text-[#7c8aa0]">
+                <ShieldCheck
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[#94a3b8]"
+                />
+                <span>Token stays on device · $0 hosting</span>
               </p>
             </div>
           </section>
@@ -1095,34 +1140,44 @@ export function App() {
 
         {screen === "device" && deviceData && (
           <section className="flex flex-1 flex-col">
-            <h2 className="text-[18px] font-semibold tracking-[-0.01em] text-[#eef2f8]">
-              Enter your GitHub device code
+            <h2 className="text-balance text-[20px] font-bold leading-snug tracking-[-0.025em] text-[#f1f5f9]">
+              Authorize this device
             </h2>
-            <p className="mt-1.5 text-[14px] leading-snug text-[#98a8c0]">
-              Tap the code to copy it, then open GitHub and approve access.
+            <p className="mt-1.5 text-[14px] leading-snug text-[#94a3b8]">
+              Tap the readout below to copy your one-time code, then approve on
+              GitHub.
             </p>
 
             <button
               type="button"
               onClick={() => void handleCopyCode()}
-              className="mt-6 flex w-full flex-col items-center justify-center gap-2 rounded-2xl border border-[#2c3c57] bg-[#121926] px-4 py-7 text-center transition-colors active:bg-[#182233] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+              aria-label={`Copy device code ${deviceData.user_code}`}
+              className={`instrument-well mt-5 flex w-full flex-col items-center justify-center gap-2.5 rounded-[14px] border-[rgba(255,255,255,0.1)] px-4 py-7 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:border-[rgba(255,255,255,0.18)] active:scale-[0.99] active:bg-[#101723] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
             >
-              <span className="font-mono text-[32px] font-semibold leading-none tracking-[0.12em] text-[#eef2f8] select-all">
+              <span className="font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]">
+                One-time device code
+              </span>
+              <span
+                translate="no"
+                className="font-mono text-[30px] font-semibold leading-none tracking-[0.12em] tabular-nums text-[#f1f5f9] select-all"
+              >
                 {formatCodeDisplay(deviceData.user_code)}
               </span>
               <span
                 aria-live="polite"
-                className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#5b9dff]"
+                className={`inline-flex items-center gap-1.5 font-mono text-[11px] font-medium ${
+                  copied ? "text-[#34d399]" : "text-[#94a3b8]"
+                }`}
               >
                 {copied ? (
                   <>
-                    <Check className="h-4 w-4 text-[#34d399]" />
-                    <span className="text-[#34d399]">Copied to clipboard</span>
+                    <Check aria-hidden="true" className="h-3.5 w-3.5" />
+                    Copied to clipboard
                   </>
                 ) : (
                   <>
-                    <Copy className="h-3.5 w-3.5" />
-                    Tap code to copy
+                    <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+                    Tap to copy
                   </>
                 )}
               </span>
@@ -1131,9 +1186,9 @@ export function App() {
             <button
               type="button"
               onClick={() => void handleOpenGitHubVerify()}
-              className="mt-5 flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#5b9dff] px-4 py-3 text-[15px] font-semibold text-[#07111f] transition-colors hover:bg-[#78b0ff] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+              className={`mt-5 flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
             >
-              <ExternalLink className="h-4 w-4" />
+              <ExternalLink aria-hidden="true" className="h-4 w-4" />
               Open GitHub &amp; Authorize
             </button>
 
@@ -1141,50 +1196,47 @@ export function App() {
               type="button"
               disabled={devicePollStatus.kind === "checking"}
               onClick={handleCheckAuthNow}
-              className="mt-3 flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#2c3c57] bg-[#121926] px-4 py-2.5 text-[14px] font-medium text-[#eef2f8] transition-colors hover:bg-[#182233] disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+              className={`instrument-card mt-2.5 flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[10px] px-4 py-2.5 text-[14px] font-semibold text-[#f1f5f9] hover:border-[rgba(255,255,255,0.16)] active:scale-[0.985] disabled:opacity-65 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
             >
               <RefreshCw
-                className={`h-4 w-4 text-[#5b9dff] ${
+                aria-hidden="true"
+                className={`h-4 w-4 text-[#94a3b8] ${
                   devicePollStatus.kind === "checking" ? "animate-spin" : ""
                 }`}
               />
               {devicePollStatus.kind === "checking"
-                ? "Checking authorization..."
-                : "I've Authorized — Check Now"}
+                ? "Checking authorization…"
+                : "I’ve Authorized — Check Now"}
             </button>
 
             <div
               aria-live="polite"
-              className={`mt-5 flex items-center justify-center gap-2.5 text-center text-[13px] ${
-                devicePollStatus.kind === "network_waiting" ||
-                devicePollStatus.kind === "paused"
-                  ? "text-[#cbd5e1]"
-                  : "text-[#98a8c0]"
-              }`}
+              className="instrument-well mt-4 flex items-center justify-center gap-2 rounded-[10px] px-3.5 py-2.5 text-center font-mono text-[11px] tabular-nums text-[#94a3b8]"
             >
               <Loader2
-                className={`h-4 w-4 shrink-0 animate-spin ${
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 animate-spin ${
                   devicePollStatus.kind === "network_waiting" ||
                   devicePollStatus.kind === "paused"
                     ? "text-[#fbbf24]"
-                    : "text-[#5b9dff]"
+                    : "text-[#94a3b8]"
                 }`}
               />
-              <span>
+              <span className="truncate">
                 {devicePollStatus.kind === "network_waiting"
                   ? devicePollStatus.message
                   : devicePollStatus.kind === "paused"
                     ? NETWORK_WAITING_MESSAGE
                     : devicePollStatus.kind === "checking"
-                      ? "Checking authorization now..."
-                      : `Waiting for authorization (checking every ${pollInterval}s)...`}
+                      ? "Checking authorization…"
+                      : `Polling GitHub every ${pollInterval}s…`}
               </span>
             </div>
 
             <button
               type="button"
               onClick={handleCancelAuth}
-              className="mt-6 flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[#233046] bg-transparent px-4 py-2.5 text-[14px] font-medium text-[#98a8c0] transition-colors hover:bg-[#121926] hover:text-[#eef2f8]"
+              className={`mt-4 flex min-h-[44px] w-full items-center justify-center rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-transparent px-4 py-2.5 text-[13px] font-medium text-[#94a3b8] hover:border-[rgba(255,255,255,0.14)] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
             >
               Cancel
             </button>
@@ -1193,101 +1245,191 @@ export function App() {
 
         {screen === "dashboard" && (
           <section className="flex flex-1 flex-col">
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#1d283b] bg-[#121926] px-3.5 py-2.5">
+            <div className="instrument-well flex items-center justify-between gap-2 rounded-[10px] py-1 pl-3 pr-1">
               <div className="flex min-w-0 items-center gap-2.5">
                 {user?.avatar_url && !avatarFailed ? (
                   <img
                     src={user.avatar_url}
                     alt={`${user.login} avatar`}
+                    width={28}
+                    height={28}
                     referrerPolicy="no-referrer"
                     onError={() => setAvatarFailed(true)}
-                    className="h-8 w-8 shrink-0 rounded-full border border-[#2a3952] object-cover"
+                    className="h-7 w-7 shrink-0 rounded-full border border-[rgba(255,255,255,0.1)] object-cover"
                   />
                 ) : (
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[#2a3952] bg-[#182233] text-[13px] font-semibold text-[#eef2f8]">
+                  <div
+                    aria-hidden="true"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[rgba(255,255,255,0.1)] bg-[#101723] text-[12px] font-semibold text-[#f1f5f9]"
+                  >
                     {userInitial}
                   </div>
                 )}
                 <div className="min-w-0">
-                  <p className="truncate text-[14px] font-medium text-[#eef2f8]">
-                    {user?.login ? `@${user.login}` : "GitHub connected"}
+                  <p
+                    translate="no"
+                    className="truncate text-[13px] font-semibold leading-tight text-[#f1f5f9]"
+                  >
+                    {user?.login ? `@${user.login}` : "GitHub"}
                   </p>
-                  <p className="truncate text-[12px] text-[#6c7d97]">
-                    {user?.name || "Personal Codespaces account"}
+                  <p className="mt-0.5 truncate font-mono text-[10px] font-medium uppercase leading-none tracking-[0.08em] text-[#7c8aa0]">
+                    Codespaces
                   </p>
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={isRefreshing || !token}
-                onClick={() =>
-                  token && void refreshDashboard(token, activeConfig.fullName)
-                }
-                aria-label="Refresh workspace status"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#233046] bg-[#182233] text-[#98a8c0] transition-colors hover:text-[#eef2f8] disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`}
-                />
-              </button>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  disabled={isRefreshing || !token}
+                  onClick={() =>
+                    token && void refreshDashboard(token, activeConfig.fullName)
+                  }
+                  aria-label="Refresh workspace status"
+                  className={`flex h-11 w-11 items-center justify-center rounded-[6px] text-[#94a3b8] hover:bg-[rgba(255,255,255,0.06)] hover:text-[#f1f5f9] active:bg-[rgba(255,255,255,0.1)] disabled:opacity-50 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+                >
+                  <RefreshCw
+                    aria-hidden="true"
+                    className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  aria-label="Sign out"
+                  className={`flex h-11 w-11 items-center justify-center rounded-[6px] text-[#94a3b8] hover:bg-[rgba(255,255,255,0.06)] hover:text-[#f1f5f9] active:bg-[rgba(255,255,255,0.1)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+                >
+                  <LogOut aria-hidden="true" className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
-            <div className="mt-4 rounded-2xl border border-[#233046] bg-[#121926] p-4">
-              <div className="flex items-center justify-between gap-2">
-                <StatusBadge state={codespace?.state ?? null} />
-                <span className="text-[12px] text-[#6c7d97]">Port 8787</span>
+            <article className="instrument-card mt-4 overflow-hidden rounded-[14px]">
+              <div className="flex items-center justify-between gap-3 border-b border-[rgba(255,255,255,0.08)] px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dotClass}`}
+                  />
+                  <span
+                    className={`truncate font-mono text-[11px] font-semibold uppercase tracking-[0.08em] tabular-nums ${statusMeta.textClass}`}
+                  >
+                    {statusMeta.label}
+                  </span>
+                </div>
+                <span className="shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]">
+                  {codespace ? "CODESPACE" : "DEVBOX"}
+                </span>
               </div>
 
-              <h2 className="mt-3.5 truncate text-[17px] font-semibold text-[#eef2f8]">
-                {codespace?.display_name || codespace?.name || "No Devbox created"}
-              </h2>
-
-              <p className="mt-1 truncate font-mono text-[12px] text-[#98a8c0]">
-                {codespace?.repository?.full_name || activeConfig.fullName}
-              </p>
-
-              <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 border-t border-[#1d283b] pt-3 text-[12px] text-[#98a8c0]">
-                <span>{machineLabel}</span>
-                <span>{idleMinutes}m auto-stop</span>
+              <div className="px-4 py-4">
+                <h2
+                  translate={codespace ? "no" : undefined}
+                  className="truncate text-[21px] font-bold leading-tight tracking-[-0.025em] text-[#f1f5f9]"
+                >
+                  {workspaceHeading}
+                </h2>
+                <p
+                  translate="no"
+                  className="mt-1.5 truncate font-mono text-[12px] font-normal leading-snug text-[#94a3b8]"
+                >
+                  {codespace?.repository?.full_name || activeConfig.fullName}
+                </p>
               </div>
 
-              {(isWorking || progressLabel) && (
+              <div className="grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)_minmax(0,0.8fr)] divide-x divide-[rgba(255,255,255,0.08)] border-t border-[rgba(255,255,255,0.08)] bg-[#0c121c]">
+                <div className="px-3 py-3" title={machineRawLabel}>
+                  <p className="font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]">
+                    COMPUTE
+                  </p>
+                  <p
+                    translate="no"
+                    className="mt-1 truncate whitespace-nowrap font-mono text-[12px] font-medium tabular-nums text-[#f1f5f9]"
+                  >
+                    {computeSpec}
+                  </p>
+                </div>
+                <div className="px-3 py-3">
+                  <p className="font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]">
+                    AUTO-STOP
+                  </p>
+                  <p className="mt-1 truncate whitespace-nowrap font-mono text-[12px] font-medium tabular-nums text-[#f1f5f9]">
+                    {idleMinutes}m
+                  </p>
+                </div>
+                <div className="px-3 py-3">
+                  <p className="font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]">
+                    PORT
+                  </p>
+                  <p className="mt-1 truncate whitespace-nowrap font-mono text-[12px] font-medium tabular-nums text-[#f1f5f9]">
+                    :{IDE_PORT}
+                  </p>
+                </div>
+              </div>
+
+              {showDynamicStatusStrip && (
                 <div
                   aria-live="polite"
-                  className="mt-3.5 flex items-center gap-2 rounded-lg border border-[#273854] bg-[#0e1522] px-3 py-2 text-[13px] text-[#c7d6ec]"
+                  className={`flex items-center gap-2 border-t border-[rgba(255,255,255,0.08)] px-4 py-2.5 text-[12px] leading-snug ${
+                    showCardErrorBanner
+                      ? "bg-[#141016] text-[#fca5a5]"
+                      : "bg-[#0c121c] text-[#94a3b8]"
+                  }`}
                 >
-                  {isWorking ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#5b9dff]" />
+                  {hasActiveProgressBanner ? (
+                    <>
+                      <Loader2
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fbbf24]"
+                      />
+                      <span className="font-mono text-[11px] font-medium text-[#f1f5f9]">
+                        {formatEllipsis(progressLabel ?? "Working…")}
+                      </span>
+                    </>
+                  ) : isShuttingDownBanner ? (
+                    <>
+                      <Loader2
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 animate-spin text-[#38bdf8]"
+                      />
+                      <span className="font-medium text-[#7dd3fc]">
+                        {infoNote ||
+                          "Stopping workspace to pause free monthly hours…"}
+                      </span>
+                    </>
+                  ) : showCardErrorBanner ? (
+                    <>
+                      <AlertCircle
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[#f87171]"
+                      />
+                      <span>
+                        Devbox entered {codespace?.state} state. Restart or
+                        recreate it in GitHub Codespaces.
+                      </span>
+                    </>
                   ) : (
-                    <Check className="h-4 w-4 shrink-0 text-[#34d399]" />
+                    <span>{infoNote}</span>
                   )}
-                  <span className="font-medium">{progressLabel ?? "Working..."}</span>
                 </div>
               )}
+            </article>
 
-              {infoNote && (
-                <p className="mt-3 text-[12px] leading-snug text-[#98a8c0]">
-                  {infoNote}
-                </p>
-              )}
-            </div>
-
-            <div className="mt-5 flex flex-col gap-2.5">
+            <div className="mt-4 flex flex-col gap-2.5">
               <button
                 type="button"
                 disabled={isPrimaryCtaBusy}
                 onClick={() => void handleLaunchOrOpen()}
-                className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#5b9dff] px-4 py-3 text-[15px] font-semibold text-[#07111f] transition-colors hover:bg-[#78b0ff] disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b9dff]"
+                className={`flex min-h-[50px] w-full items-center justify-center gap-2 rounded-[10px] bg-[#f1f5f9] px-4 py-3 text-[15px] font-semibold tracking-[-0.01em] text-[#090d16] hover:bg-[#ffffff] active:scale-[0.985] active:bg-[#dce3ec] disabled:opacity-70 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
               >
                 {showPrimarySpinner ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
                 ) : !codespace ? (
-                  <Plus className="h-4 w-4" />
+                  <Plus aria-hidden="true" className="h-4 w-4" />
                 ) : isCodespaceRunning(codespace.state) ? (
-                  <ExternalLink className="h-4 w-4" />
+                  <ExternalLink aria-hidden="true" className="h-4 w-4" />
                 ) : (
-                  <Play className="h-4 w-4 fill-current" />
+                  <Play aria-hidden="true" className="h-4 w-4 fill-current" />
                 )}
                 {primaryCtaLabel}
               </button>
@@ -1296,7 +1438,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleCancelWake}
-                  className="flex min-h-[42px] w-full items-center justify-center rounded-xl border border-[#233046] bg-transparent px-4 py-2 text-[13px] font-medium text-[#98a8c0] hover:bg-[#121926] hover:text-[#eef2f8]"
+                  className={`flex min-h-[44px] w-full items-center justify-center rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-[#0c121c] px-4 py-2 text-[13px] font-medium text-[#94a3b8] hover:border-[rgba(255,255,255,0.14)] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
                 >
                   Stop waiting
                 </button>
@@ -1307,111 +1449,148 @@ export function App() {
                   type="button"
                   disabled={isStopping}
                   onClick={() => void handleStopWorkspace()}
-                  className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#492c2e] bg-[#1d1419] px-4 py-2.5 text-[14px] font-medium text-[#fca5a5] transition-colors hover:bg-[#271820] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f87171]"
+                  className={`flex min-h-[46px] w-full items-center justify-center gap-2 whitespace-nowrap rounded-[10px] border border-[rgba(248,113,113,0.24)] bg-[#141016] px-3 py-2.5 text-[13px] font-semibold text-[#fca5a5] hover:border-[rgba(248,113,113,0.38)] hover:bg-[#1b141d] active:scale-[0.985] disabled:opacity-60 ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_DANGER}`}
                 >
                   {isStopping ? (
                     <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Stopping workspace...
+                      <Loader2
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 animate-spin"
+                      />
+                      Stopping workspace…
                     </>
                   ) : (
                     <>
-                      <Square className="h-3.5 w-3.5 fill-current" />
-                      Stop Workspace (Save Free Hours)
+                      <Square
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 fill-current"
+                      />
+                      Stop Workspace · Save Free Hours
                     </>
                   )}
                 </button>
               )}
             </div>
 
-            <div className="mt-5 rounded-xl border border-[#1d283b] bg-[#0f1623] px-3.5 py-3 text-[13px] leading-snug text-[#98a8c0]">
-              <p className="font-medium text-[#d6e0f0]">
-                First time? Sign in with Google inside the IDE banner.
-              </p>
-              <p className="mt-1 text-[12px] text-[#6c7d97]">
-                If the page is still booting right after waking, wait a few
-                seconds and pull to refresh.
-              </p>
+            <div className="mt-5 border-t border-[rgba(255,255,255,0.08)]">
+              <button
+                type="button"
+                onClick={() =>
+                  setSetupNotesToggle((prev) => !(prev ?? (hasLoadedDashboard && codespace === null)))
+                }
+                aria-expanded={isSetupNotesExpanded}
+                className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+              >
+                <span>Setup notes</span>
+                {isSetupNotesExpanded ? (
+                  <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+                ) : (
+                  <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
+                )}
+              </button>
+
+              {isSetupNotesExpanded && (
+                <div className="pb-3.5 text-[13px] leading-relaxed text-[#94a3b8]">
+                  <p>
+                    First time opening the IDE? Sign in with Google from the
+                    banner inside the workspace.
+                  </p>
+                  <p className="mt-1.5 text-[12px] text-[#7c8aa0]">
+                    If port{" "}
+                    <span className="font-mono tabular-nums text-[#94a3b8]">
+                      :{IDE_PORT}
+                    </span>{" "}
+                    is still booting right after waking, wait a few seconds and
+                    refresh the page.
+                  </p>
+                </div>
+              )}
             </div>
           </section>
         )}
 
-        <footer className="mt-auto pt-7">
-          <div className="border-t border-[#1a2436] pt-3">
+        <footer className="mt-auto pt-5">
+          <div className="border-y border-[rgba(255,255,255,0.08)]">
             <button
               type="button"
               onClick={() => setAdvancedOpen((prev) => !prev)}
               aria-expanded={advancedOpen}
-              className="flex w-full items-center justify-between py-2 text-left text-[12px] font-medium text-[#6c7d97] transition-colors hover:text-[#98a8c0]"
+              className={`flex min-h-[44px] w-full items-center justify-between py-2 text-left text-[13px] font-medium text-[#94a3b8] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
             >
-              <span>Advanced: Custom Client ID / Repo</span>
+              <span className="truncate">Advanced: Custom Client ID / Repo</span>
               {advancedOpen ? (
-                <ChevronUp className="h-4 w-4 shrink-0" />
+                <ChevronUp aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
               ) : (
-                <ChevronDown className="h-4 w-4 shrink-0" />
+                <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-[#7c8aa0]" />
               )}
             </button>
 
             {advancedOpen && (
               <form
                 onSubmit={(e) => void handleSaveAdvanced(e)}
-                className="mt-2 space-y-3 rounded-xl border border-[#233046] bg-[#121926] p-3.5"
+                className="instrument-card mb-3 space-y-3 rounded-[10px] p-3.5"
               >
                 <div>
                   <label
                     htmlFor="custom-client-id"
-                    className="block text-[12px] font-medium text-[#c6d2e4]"
+                    className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
                   >
                     GitHub OAuth Client ID (public)
                   </label>
                   <input
                     id="custom-client-id"
+                    name="clientId"
                     type="text"
+                    autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     placeholder={getDefaultClientId()}
                     value={clientIdDraft}
                     onChange={(e) => setClientIdDraft(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#2a3952] bg-[#0b101b] px-3 py-2 font-mono text-[13px] text-[#eef2f8] placeholder-[#52627b] focus:border-[#5b9dff] focus:outline-none"
+                    className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
                   />
                 </div>
 
                 <div>
                   <label
                     htmlFor="custom-repo"
-                    className="block text-[12px] font-medium text-[#c6d2e4]"
+                    className="block font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#7c8aa0]"
                   >
                     Devbox Repository (owner/repo)
                   </label>
                   <input
                     id="custom-repo"
+                    name="targetRepo"
                     type="text"
+                    autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     placeholder={DEFAULT_TARGET_REPO}
                     value={repoDraft}
                     onChange={(e) => setRepoDraft(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-[#2a3952] bg-[#0b101b] px-3 py-2 font-mono text-[13px] text-[#eef2f8] placeholder-[#52627b] focus:border-[#5b9dff] focus:outline-none"
+                    className={`mt-1.5 w-full rounded-[6px] border border-[rgba(255,255,255,0.1)] bg-[#0c121c] px-3 py-2.5 font-mono text-[13px] text-[#f1f5f9] placeholder-[#7c8aa0] focus-visible:border-[rgba(255,255,255,0.28)] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
                   />
                 </div>
 
                 {settingsMessage && (
-                  <p className="text-[12px] text-[#98a8c0]">{settingsMessage}</p>
+                  <p aria-live="polite" className="text-[12px] text-[#94a3b8]">
+                    {settingsMessage}
+                  </p>
                 )}
 
                 <div className="flex gap-2">
                   <button
                     type="submit"
-                    className="min-h-[40px] flex-1 rounded-lg bg-[#233552] px-3 py-2 text-[13px] font-medium text-[#eef2f8] hover:bg-[#2d4368]"
+                    className={`min-h-[44px] flex-1 rounded-[6px] border border-[rgba(255,255,255,0.14)] bg-[#172132] px-3 py-2 text-[13px] font-semibold text-[#f1f5f9] hover:bg-[#1e2b40] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
                   >
                     Save
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleResetAdvanced()}
-                    className="min-h-[40px] rounded-lg border border-[#2a3952] px-3 py-2 text-[13px] font-medium text-[#98a8c0] hover:text-[#eef2f8]"
+                    className={`min-h-[44px] rounded-[6px] border border-[rgba(255,255,255,0.08)] bg-transparent px-4 py-2 text-[13px] font-medium text-[#94a3b8] hover:border-[rgba(255,255,255,0.14)] hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
                   >
                     Reset
                   </button>
@@ -1420,9 +1599,56 @@ export function App() {
             )}
           </div>
 
-          <p className="mt-3 text-center text-[11px] leading-snug text-[#55657e]">
-            Independent open-source community project; not affiliated with or
-            endorsed by Google.
+          <nav
+            aria-label="Project links"
+            className="mt-2 flex flex-wrap items-center justify-center gap-x-1 text-[12px] font-medium text-[#94a3b8]"
+          >
+            <a
+              href={REPO_LINKS.github}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void handleOpenExternalLink(REPO_LINKS.github);
+              }}
+              className={`inline-flex min-h-[44px] items-center rounded-[6px] px-2 hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            >
+              GitHub
+            </a>
+            <span aria-hidden="true" className="text-[#7c8aa0]">
+              ·
+            </span>
+            <a
+              href={REPO_LINKS.releases}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void handleOpenExternalLink(REPO_LINKS.releases);
+              }}
+              className={`inline-flex min-h-[44px] items-center rounded-[6px] px-2 hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            >
+              Releases
+            </a>
+            <span aria-hidden="true" className="text-[#7c8aa0]">
+              ·
+            </span>
+            <a
+              href={REPO_LINKS.issues}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void handleOpenExternalLink(REPO_LINKS.issues);
+              }}
+              className={`inline-flex min-h-[44px] items-center rounded-[6px] px-2 hover:text-[#f1f5f9] ${TRANSITION_BUTTON_CLASSES} ${FOCUS_RING_LIGHT}`}
+            >
+              Issues
+            </a>
+          </nav>
+
+          <p className="mt-0.5 text-center font-mono text-[11px] leading-snug text-[#7c8aa0]">
+            Built by @InertGold · Your Cloud, Your Keys · MIT
           </p>
         </footer>
       </main>

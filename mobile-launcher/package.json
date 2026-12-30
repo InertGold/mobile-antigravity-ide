@@ -19,6 +19,8 @@
     "@capacitor/clipboard": "^7.0.4",
     "@capacitor/core": "^7.6.11",
     "@capacitor/preferences": "^7.0.4",
+    "@fontsource/jetbrains-mono": "^6.0.2",
+    "@fontsource/plus-jakarta-sans": "^6.0.2",
     "lucide-react": "^0.511.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
