@@ -12,7 +12,7 @@ export const GITHUB_DEVICE_CODE_URL = "https://github.com/login/device/code";
 export const GITHUB_ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token";
 
 export const LAUNCHER_BG_COLOR = "#090d16";
-export const LAUNCHER_VERSION = "1.2.2";
+export const LAUNCHER_VERSION = "1.2.2.1";
 
 export const REPO_LINKS = {
   github: "https://github.com/InertGold/mobile-antigravity-ide",

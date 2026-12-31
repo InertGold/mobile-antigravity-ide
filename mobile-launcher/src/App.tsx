@@ -695,19 +695,21 @@ export function App() {
       return;
     }
 
+    const isCreatingRequest = !codespace;
     dashboardMutationSeqRef.current += 1;
     wakeAbortRef.current?.abort();
     const controller = new AbortController();
     wakeAbortRef.current = controller;
     setIsWorking(true);
+    if (isCreatingRequest) {
+      setProgressLabel("Creating Devbox...");
+    }
 
     try {
       let target = codespace;
-      let isCreating = false;
+      let isCreating = isCreatingRequest;
 
       if (!target) {
-        isCreating = true;
-        setProgressLabel("Creating Devbox...");
         target = await createCodespace(token, activeConfig.owner, activeConfig.repo);
         if (controller.signal.aborted) return;
         dashboardMutationSeqRef.current += 1;
@@ -744,6 +746,9 @@ export function App() {
       setProgressLabel(null);
       await handleOpenIde(ready);
     } catch (err) {
+      if (controller.signal.aborted) {
+        return;
+      }
       if (isAbortError(err)) {
         setProgressLabel(null);
         return;
@@ -757,8 +762,8 @@ export function App() {
     } finally {
       if (wakeAbortRef.current === controller) {
         wakeAbortRef.current = null;
+        setIsWorking(false);
       }
-      setIsWorking(false);
     }
   }, [
     activeConfig.owner,
@@ -965,6 +970,8 @@ export function App() {
 
   const userInitial = (user?.login?.charAt(0) || "G").toUpperCase();
 
+  const isCreatingBanner =
+    isWorking && progressLabel === "Creating Devbox...";
   const hasActiveProgressBanner =
     isWorking ||
     (Boolean(progressLabel) && progressLabel !== "Ready") ||
@@ -975,6 +982,7 @@ export function App() {
   const showCardInfoBanner =
     Boolean(infoNote) && codespace?.state !== "Available";
   const showDynamicStatusStrip =
+    isCreatingBanner ||
     hasActiveProgressBanner ||
     isShuttingDownBanner ||
     showCardErrorBanner ||
@@ -1465,13 +1473,31 @@ export function App() {
               {showDynamicStatusStrip && (
                 <div
                   aria-live="polite"
-                  className={`flex items-center gap-2 border-t border-[rgba(255,255,255,0.08)] px-4 py-2.5 text-[12px] leading-snug ${
-                    showCardErrorBanner
-                      ? "bg-[#141016] text-[#fca5a5]"
-                      : "bg-[#0c121c] text-[#94a3b8]"
+                  className={`flex border-t px-4 text-[12px] leading-snug ${
+                    isCreatingBanner
+                      ? "items-start gap-2.5 border-[rgba(245,158,11,0.28)] bg-[rgba(245,158,11,0.08)] py-3 text-[#cbd5e1]"
+                      : showCardErrorBanner
+                        ? "items-center gap-2 border-[rgba(255,255,255,0.08)] bg-[#141016] py-2.5 text-[#fca5a5]"
+                        : "items-center gap-2 border-[rgba(255,255,255,0.08)] bg-[#0c121c] py-2.5 text-[#94a3b8]"
                   }`}
                 >
-                  {hasActiveProgressBanner ? (
+                  {isCreatingBanner ? (
+                    <>
+                      <Loader2
+                        aria-hidden="true"
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#fbbf24]"
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="text-[13px] font-semibold leading-snug text-[#fef3c7]">
+                          Creating your Devbox (one-time setup)
+                        </p>
+                        <p className="text-[12px] font-normal leading-snug text-[#cbd5e1]">
+                          Usually takes 2–3 minutes the first time. Future wakes
+                          take ~20–30s.
+                        </p>
+                      </div>
+                    </>
+                  ) : hasActiveProgressBanner ? (
                     <>
                       <Loader2
                         aria-hidden="true"

@@ -1319,7 +1319,7 @@ describe("Telemetry formatting and launcher metadata", () => {
   it("formats trailing ASCII ellipses and exposes version + repo footer links", () => {
     assert.equal(formatEllipsis("Waking Devbox..."), "Waking Devbox…");
     assert.equal(formatEllipsis("Ready"), "Ready");
-    assert.equal(LAUNCHER_VERSION, "1.2.2");
+    assert.equal(LAUNCHER_VERSION, "1.2.2.1");
     assert.equal(
       REPO_LINKS.github,
       "https://github.com/InertGold/mobile-antigravity-ide",
