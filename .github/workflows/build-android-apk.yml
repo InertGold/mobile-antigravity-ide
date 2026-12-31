@@ -104,6 +104,58 @@ jobs:
           path: mobile-launcher/ZeroGravityIDE-android.apk
           if-no-files-found: error
 
+      - name: Extract release notes from CHANGELOG.md
+        id: release_notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          NOTES_FILE="/tmp/release-notes.md"
+          rm -f "$NOTES_FILE"
+          TAG="${GITHUB_REF_NAME}"
+          REPO="${GITHUB_REPOSITORY}"
+          if [ -f CHANGELOG.md ]; then
+            BODY="$(awk -v tag="$TAG" '
+              { sub(/\r$/, "") }
+              $0 == "## [" tag "]" || index($0, "## [" tag "] ") == 1 { in_sec = 1; next }
+              in_sec && (/^## \[/ || /^\[[^]]+\]: http/) { exit }
+              in_sec { lines[++n] = $0 }
+              END {
+                start = 1; while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+                end = n; while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+                for (i = start; i <= end; i++) print lines[i]
+              }
+            ' CHANGELOG.md)"
+          else
+            BODY=""
+          fi
+
+          if [ -n "$BODY" ]; then
+            PREV_TAG="$(awk -v tag="$TAG" '
+              { sub(/\r$/, "") }
+              /^## \[/ {
+                line = $0
+                sub(/^## \[/, "", line)
+                sub(/\].*$/, "", line)
+                if (found) { print line; exit }
+                if (line == tag) { found = 1 }
+              }
+            ' CHANGELOG.md)"
+            {
+              printf '%s\n\n' "$BODY"
+              printf '### Install\n'
+              printf 'Download and install **`ZeroGravityIDE-android.apk`** from the assets below.\n'
+              if [ -n "$PREV_TAG" ]; then
+                printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV_TAG" "$TAG"
+              else
+                printf '\n**Release**: https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
+              fi
+            } > "$NOTES_FILE"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Extracted release notes for $TAG from CHANGELOG.md"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No CHANGELOG.md entry found for $TAG; falling back to auto-generated release notes."
+          fi
+
       - name: Attach APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -111,4 +163,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: mobile-launcher/ZeroGravityIDE-android.apk
-          generate_release_notes: true
+          body_path: ${{ steps.release_notes.outputs.found == 'true' && '/tmp/release-notes.md' || '' }}
+          generate_release_notes: ${{ steps.release_notes.outputs.found != 'true' }}
