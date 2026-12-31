@@ -1,7 +1,7 @@
 {
   "name": "zero-gravity-ide-launcher",
   "private": true,
-  "version": "2.0.1",
+  "version": "1.2.2",
   "description": "Zero Gravity IDE Android APK launcher for GitHub Codespaces and Google Antigravity CLI (agy)",
   "type": "module",
   "scripts": {

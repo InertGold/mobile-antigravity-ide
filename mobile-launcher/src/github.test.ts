@@ -6,6 +6,7 @@ import {
   findTargetCodespace,
   FOREGROUND_STATUS_POLL_INTERVAL_MS,
   getCodespace,
+  getRepositoryId,
   getTransitionalCtaLabel,
   GitHubApiError,
   GitHubAuthError,
@@ -767,35 +768,54 @@ describe("ShuttingDown polling and transitional primary CTA helpers", () => {
 });
 
 describe("60m idle timeout, no-store status fetches, and resilient stop", () => {
-  it("defaults idle timeout to 60 minutes and sends it when creating a Codespace", async () => {
+  it("defaults idle timeout to 60 minutes and creates via GET /repos/{owner}/{repo} -> POST /user/codespaces", async () => {
     assert.equal(DEFAULT_IDLE_TIMEOUT_MINUTES, 60);
 
     const requests: HttpRequestOptions[] = [];
     const mockHttp: HttpClient = async (req) => {
       requests.push(req);
-      if (req.method === "GET") {
+      if (
+        req.method === "GET" &&
+        req.url === "https://api.github.com/repos/InertGold/mobile-antigravity-ide"
+      ) {
+        return {
+          status: 200,
+          data: { id: 987654321 },
+        };
+      }
+      if (
+        req.method === "GET" &&
+        req.url ===
+          "https://api.github.com/repos/InertGold/mobile-antigravity-ide/codespaces/machines"
+      ) {
         return {
           status: 200,
           data: {
             machines: [
               {
-                name: "basicLinux32gb",
+                name: "twoCore4gb32d",
                 cpus: 2,
-                memory_in_bytes: 8e9,
+                memory_in_bytes: 4e9,
                 storage_in_bytes: 32e9,
               },
             ],
           },
         };
       }
-      return {
-        status: 201,
-        data: {
-          name: "zero-gravity-new",
-          state: "Queued",
-          idle_timeout_minutes: 60,
-        },
-      };
+      if (
+        req.method === "POST" &&
+        req.url === "https://api.github.com/user/codespaces"
+      ) {
+        return {
+          status: 201,
+          data: {
+            name: "zero-gravity-new",
+            state: "Queued",
+            idle_timeout_minutes: 60,
+          },
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
     const created = await createCodespace(
@@ -805,11 +825,235 @@ describe("60m idle timeout, no-store status fetches, and resilient stop", () => 
       mockHttp,
     );
     assert.equal(created.idle_timeout_minutes, 60);
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "GET https://api.github.com/repos/InertGold/mobile-antigravity-ide",
+        "GET https://api.github.com/repos/InertGold/mobile-antigravity-ide/codespaces/machines",
+        "POST https://api.github.com/user/codespaces",
+      ],
+    );
 
-    const createReq = requests.find((r) => r.method === "POST");
-    assert.ok(createReq);
-    assert.equal(createReq.data?.idle_timeout_minutes, 60);
-    assert.equal(createReq.data?.machine, "basicLinux32gb");
+    const createReq = requests[2];
+    assert.deepEqual(createReq.data, {
+      repository_id: 987654321,
+      ref: "main",
+      machine: "twoCore4gb32d",
+      display_name: "zero-gravity-ide",
+      idle_timeout_minutes: 60,
+    });
+  });
+
+  it("falls back to basicLinux32gb when codespaces/machines returns 403 or 404", async () => {
+    for (const status of [403, 404]) {
+      const requests: HttpRequestOptions[] = [];
+      const mockHttp: HttpClient = async (req) => {
+        requests.push(req);
+        if (
+          req.method === "GET" &&
+          req.url ===
+            "https://api.github.com/repos/InertGold/mobile-antigravity-ide"
+        ) {
+          return {
+            status: 200,
+            data: { id: 424242 },
+          };
+        }
+        if (
+          req.method === "GET" &&
+          req.url ===
+            "https://api.github.com/repos/InertGold/mobile-antigravity-ide/codespaces/machines"
+        ) {
+          return {
+            status,
+            data: {
+              message:
+                status === 403
+                  ? "Must have admin rights to Repository."
+                  : "Not Found",
+            },
+            headers: {
+              "X-OAuth-Scopes": "codespace, read:user",
+              "X-Accepted-OAuth-Scopes": "repo",
+            },
+          };
+        }
+        if (
+          req.method === "POST" &&
+          req.url === "https://api.github.com/user/codespaces"
+        ) {
+          return {
+            status: 201,
+            data: {
+              name: "zero-gravity-fallback",
+              state: "Queued",
+              idle_timeout_minutes: 60,
+            },
+          };
+        }
+        throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+      };
+
+      const created = await createCodespace(
+        "gho_test",
+        "InertGold",
+        "mobile-antigravity-ide",
+        mockHttp,
+      );
+      assert.equal(created.name, "zero-gravity-fallback");
+      assert.deepEqual(
+        requests.map((r) => `${r.method} ${r.url}`),
+        [
+          "GET https://api.github.com/repos/InertGold/mobile-antigravity-ide",
+          "GET https://api.github.com/repos/InertGold/mobile-antigravity-ide/codespaces/machines",
+          "POST https://api.github.com/user/codespaces",
+        ],
+      );
+      assert.deepEqual(requests[2].data, {
+        repository_id: 424242,
+        ref: "main",
+        machine: "basicLinux32gb",
+        display_name: "zero-gravity-ide",
+        idle_timeout_minutes: 60,
+      });
+    }
+  });
+
+  it("propagates non-403/404 errors from codespaces/machines and rejects invalid repository ids", async () => {
+    await assert.rejects(
+      () =>
+        createCodespace(
+          "gho_expired",
+          "InertGold",
+          "mobile-antigravity-ide",
+          async (req) => {
+            if (req.url.endsWith("/codespaces/machines")) {
+              return { status: 401, data: { message: "Bad credentials" } };
+            }
+            return { status: 200, data: { id: 123 } };
+          },
+        ),
+      (err: unknown) => err instanceof GitHubApiError && err.isUnauthorized,
+    );
+
+    await assert.rejects(
+      () =>
+        createCodespace(
+          "gho_test",
+          "InertGold",
+          "mobile-antigravity-ide",
+          async (req) => {
+            if (req.url.endsWith("/codespaces/machines")) {
+              return { status: 500, data: { message: "Server error" } };
+            }
+            return { status: 200, data: { id: 123 } };
+          },
+        ),
+      (err: unknown) => err instanceof GitHubApiError && err.status === 500,
+    );
+
+    await assert.rejects(
+      () =>
+        getRepositoryId(
+          "gho_test",
+          "InertGold",
+          "mobile-antigravity-ide",
+          async () => ({ status: 200, data: { id: "not-a-number" } }),
+        ),
+      (err: unknown) =>
+        err instanceof GitHubApiError &&
+        err.status === 502 &&
+        err.endpoint === "GET /repos/InertGold/mobile-antigravity-ide",
+    );
+  });
+
+  it("enriches 403 GitHubApiError with endpoint and case-insensitive OAuth scope headers", async () => {
+    // Mixed-case headers (CapacitorHttp on Android)
+    await assert.rejects(
+      () =>
+        createCodespace(
+          "gho_test",
+          "InertGold",
+          "mobile-antigravity-ide",
+          async (req) => {
+            if (req.method === "GET" && req.url.endsWith("/codespaces/machines")) {
+              return { status: 403, data: { message: "Forbidden" } };
+            }
+            if (req.method === "GET") {
+              return { status: 200, data: { id: 555 } };
+            }
+            return {
+              status: 403,
+              data: { message: "Must have admin rights to Repository." },
+              headers: {
+                "X-OAuth-Scopes": "codespace, read:user",
+                "X-Accepted-OAuth-Scopes": "repo",
+              },
+            };
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof GitHubApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.endpoint, "POST /user/codespaces");
+        assert.equal(err.oauthScopes, "codespace, read:user");
+        assert.equal(err.acceptedOAuthScopes, "repo");
+        assert.equal(
+          err.message,
+          "403 POST /user/codespaces: Must have admin rights to Repository. (token scopes: codespace, read:user; accepted: repo)",
+        );
+        return true;
+      },
+    );
+
+    // Lowercase headers (Fetch API / WebView)
+    await assert.rejects(
+      () =>
+        getCodespace("gho_test", "zero-gravity-box", async () => ({
+          status: 403,
+          data: { message: "Resource not accessible by integration" },
+          headers: {
+            "x-oauth-scopes": "read:user",
+            "x-accepted-oauth-scopes": "codespace",
+          },
+        })),
+      (err: unknown) => {
+        assert.ok(err instanceof GitHubApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.endpoint, "GET /user/codespaces/zero-gravity-box");
+        assert.equal(err.oauthScopes, "read:user");
+        assert.equal(err.acceptedOAuthScopes, "codespace");
+        assert.equal(
+          err.message,
+          "403 GET /user/codespaces/zero-gravity-box: Resource not accessible by integration (token scopes: read:user; accepted: codespace)",
+        );
+        return true;
+      },
+    );
+
+    // Missing/empty headers default to "none" and "unspecified"
+    await assert.rejects(
+      () =>
+        listCodespaces("gho_test", async () => ({
+          status: 403,
+          data: { message: "Denied" },
+          headers: {
+            "X-OAuth-Scopes": "   ",
+          },
+        })),
+      (err: unknown) => {
+        assert.ok(err instanceof GitHubApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.endpoint, "GET /user/codespaces");
+        assert.equal(err.oauthScopes, undefined);
+        assert.equal(err.acceptedOAuthScopes, undefined);
+        assert.equal(
+          err.message,
+          "403 GET /user/codespaces: Denied (token scopes: none; accepted: unspecified)",
+        );
+        return true;
+      },
+    );
   });
 
   it("requests cache: no-store without CORS-unsafe Cache-Control headers on status GETs", async () => {
@@ -1075,7 +1319,7 @@ describe("Telemetry formatting and launcher metadata", () => {
   it("formats trailing ASCII ellipses and exposes version + repo footer links", () => {
     assert.equal(formatEllipsis("Waking Devbox..."), "Waking Devbox…");
     assert.equal(formatEllipsis("Ready"), "Ready");
-    assert.equal(LAUNCHER_VERSION, "1.2.1");
+    assert.equal(LAUNCHER_VERSION, "1.2.2");
     assert.equal(
       REPO_LINKS.github,
       "https://github.com/InertGold/mobile-antigravity-ide",

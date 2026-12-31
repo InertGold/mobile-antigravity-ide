@@ -120,13 +120,25 @@ export class GitHubAuthError extends Error {
   }
 }
 
+export interface GitHubApiErrorMeta {
+  endpoint?: string;
+  oauthScopes?: string;
+  acceptedOAuthScopes?: string;
+}
+
 export class GitHubApiError extends Error {
   readonly status: number;
+  readonly endpoint?: string;
+  readonly oauthScopes?: string;
+  readonly acceptedOAuthScopes?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, meta?: GitHubApiErrorMeta) {
     super(message);
     this.name = "GitHubApiError";
     this.status = status;
+    this.endpoint = meta?.endpoint;
+    this.oauthScopes = meta?.oauthScopes;
+    this.acceptedOAuthScopes = meta?.acceptedOAuthScopes;
   }
 
   get isUnauthorized(): boolean {
@@ -307,6 +319,21 @@ function apiHeaders(token: string, includeJsonBody = false): Record<string, stri
   return headers;
 }
 
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target && typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed || undefined;
+    }
+  }
+  return undefined;
+}
+
 async function githubApiRequest<T>(
   token: string,
   path: string,
@@ -318,6 +345,7 @@ async function githubApiRequest<T>(
 ): Promise<T> {
   const client = options.httpClient ?? (await getDefaultHttpClient());
   const method = options.method ?? "GET";
+  const endpoint = `${method} ${path}`;
   const response = await client({
     url: `${GITHUB_API_BASE}${path}`,
     method,
@@ -338,10 +366,22 @@ async function githubApiRequest<T>(
         ? "GitHub denied access to Codespaces. Check OAuth permissions or free quota."
         : `GitHub request failed (${response.status}).`;
 
-  throw new GitHubApiError(
-    response.status,
-    extractApiErrorMessage(payload, fallback),
+  const oauthScopes = getHeaderCaseInsensitive(response.headers, "X-OAuth-Scopes");
+  const acceptedOAuthScopes = getHeaderCaseInsensitive(
+    response.headers,
+    "X-Accepted-OAuth-Scopes",
   );
+  const rawMessage = extractApiErrorMessage(payload, fallback);
+  const message =
+    response.status === 403
+      ? `403 ${endpoint}: ${rawMessage} (token scopes: ${oauthScopes || "none"}; accepted: ${acceptedOAuthScopes || "unspecified"})`
+      : rawMessage;
+
+  throw new GitHubApiError(response.status, message, {
+    endpoint,
+    oauthScopes,
+    acceptedOAuthScopes,
+  });
 }
 
 export async function requestDeviceCode(
@@ -872,6 +912,30 @@ export function selectLowestCost2CoreMachine(machines: CodespaceMachine[]): stri
   return sortByCost(valid)[0].name;
 }
 
+export async function getRepositoryId(
+  token: string,
+  owner: string,
+  repo: string,
+  httpClient?: HttpClient,
+): Promise<number> {
+  const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const data = await githubApiRequest<{ id?: unknown }>(token, path, {
+    httpClient,
+  });
+  if (
+    typeof data.id !== "number" ||
+    !Number.isSafeInteger(data.id) ||
+    data.id <= 0
+  ) {
+    throw new GitHubApiError(
+      502,
+      `GitHub did not return a valid repository id for ${owner}/${repo}.`,
+      { endpoint: `GET ${path}` },
+    );
+  }
+  return data.id;
+}
+
 export async function listCodespaceMachines(
   token: string,
   owner: string,
@@ -892,23 +956,31 @@ export async function createCodespace(
   repo: string,
   httpClient?: HttpClient,
 ): Promise<CodespaceSummary> {
-  const machines = await listCodespaceMachines(token, owner, repo, httpClient);
-  const machine = selectLowestCost2CoreMachine(machines);
+  const repositoryId = await getRepositoryId(token, owner, repo, httpClient);
+  let machine = "basicLinux32gb";
+  try {
+    const machines = await listCodespaceMachines(token, owner, repo, httpClient);
+    machine = selectLowestCost2CoreMachine(machines);
+  } catch (err) {
+    if (
+      !(err instanceof GitHubApiError) ||
+      (err.status !== 403 && err.status !== 404)
+    ) {
+      throw err;
+    }
+  }
 
-  return githubApiRequest<CodespaceSummary>(
-    token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/codespaces`,
-    {
-      method: "POST",
-      data: {
-        ref: DEFAULT_REF,
-        machine,
-        display_name: DEFAULT_CODESPACE_DISPLAY_NAME,
-        idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
-      },
-      httpClient,
+  return githubApiRequest<CodespaceSummary>(token, "/user/codespaces", {
+    method: "POST",
+    data: {
+      repository_id: repositoryId,
+      ref: DEFAULT_REF,
+      machine,
+      display_name: DEFAULT_CODESPACE_DISPLAY_NAME,
+      idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
     },
-  );
+    httpClient,
+  });
 }
 
 export function getCodespace(
